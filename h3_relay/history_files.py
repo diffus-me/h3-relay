@@ -9,13 +9,13 @@ import subprocess
 
 import numpy as np
 import torch
+import folder_paths
 
 from .planning import HISTORY
 
 
-def input_path(name):
-    import folder_paths
-    root = Path(folder_paths.get_input_directory()).resolve()
+def input_path(name, user_hash: str):
+    root = Path(folder_paths.get_input_directory(user_hash)).resolve()
     path = (root / name).resolve()
     if not path.is_relative_to(root) or path == root:
         raise ValueError("History file must be inside ComfyUI input")
@@ -25,17 +25,20 @@ def input_path(name):
 class H3RelayLoadHistory:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"history_file": ("STRING", {"default": "history.npz"})}}
+        return {
+            "required": {"history_file": ("STRING", {"default": "history.npz"})},
+            "hidden": {"user_hash": "USER_HASH"},
+        }
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "load"
     CATEGORY = "H3 Relay/history files"
 
     @classmethod
-    def IS_CHANGED(cls, history_file):
-        return hashlib.sha256(input_path(history_file).read_bytes()).hexdigest()
+    def IS_CHANGED(cls, history_file, user_hash: str):
+        return hashlib.sha256(input_path(history_file, user_hash).read_bytes()).hexdigest()
 
-    def load(self, history_file):
-        with np.load(input_path(history_file), allow_pickle=False) as archive:
+    def load(self, history_file, user_hash: str):
+        with np.load(input_path(history_file, user_hash), allow_pickle=False) as archive:
             frames = archive["frames"].astype(np.float32)
         if frames.ndim != 4 or frames.shape[-1] != 3 or len(frames) not in HISTORY or not len(frames):
             raise ValueError("History must contain 1 or 17n+1 RGB frames")
@@ -49,17 +52,21 @@ class H3RelayLoadHistory:
 class H3RelaySaveHistory:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"frames": ("IMAGE",),
-                "filename_prefix": ("STRING", {"default": "h3-relay/history"})}}
+        return {
+            "required": {
+                "frames": ("IMAGE",),
+                "filename_prefix": ("STRING", {"default": "h3-relay/history"}),
+            },
+            "hidden": {"user_hash": "USER_HASH"},
+        }
     RETURN_TYPES = ("STRING",)
     FUNCTION = "save"
     OUTPUT_NODE = True
     CATEGORY = "H3 Relay/history files"
 
-    def save(self, frames, filename_prefix):
-        import folder_paths
+    def save(self, frames, filename_prefix, user_hash: str):
         import json
-        root = Path(folder_paths.get_output_directory()).resolve()
+        root = Path(folder_paths.get_output_directory(user_hash)).resolve()
         directory, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
             filename_prefix, str(root), frames.shape[2], frames.shape[1])
         path = (Path(directory) / f"{filename}_{counter:05}_history.mkv").resolve()
@@ -84,6 +91,8 @@ class H3RelaySaveHistory:
         return {"result": (json.dumps(descriptor),), "ui": {"h3_relay_history": [descriptor]}}
 
 
-NODE_CLASS_MAPPINGS = {c.__name__: c for c in (H3RelayLoadHistory, H3RelaySaveHistory)}
-NODE_DISPLAY_NAME_MAPPINGS = {"H3RelayLoadHistory": "H3 · Load Continuation History",
-                             "H3RelaySaveHistory": "H3 · Save Continuation Master"}
+# NODE_CLASS_MAPPINGS = {c.__name__: c for c in (H3RelayLoadHistory, H3RelaySaveHistory)}
+# NODE_DISPLAY_NAME_MAPPINGS = {"H3RelayLoadHistory": "H3 · Load Continuation History",
+#                              "H3RelaySaveHistory": "H3 · Save Continuation Master"}
+NODE_CLASS_MAPPINGS = {}
+NODE_DISPLAY_NAME_MAPPINGS = {}

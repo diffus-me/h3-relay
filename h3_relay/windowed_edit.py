@@ -8,6 +8,7 @@ from .planning import WINDOWS, HISTORY, WINDOW_POLICY, validate_settings, plan_w
 
 import json
 import logging
+import execution_context
 
 LOG = logging.getLogger(__name__)
 
@@ -128,7 +129,7 @@ class H3RelayWindowedEdit:
             "source_count": ("INT", {"default": 0, "min": 0, "tooltip": "0 uses all input frames. Connect preparation's source_frames to exclude its model-padding tail."}),
             "window_controls": ("STRING", {"default": "{}"})},
             "hidden": {"unique_id": "UNIQUE_ID", "extra_pnginfo": "EXTRA_PNGINFO",
-                       "execution_prompt": "PROMPT"}}
+                       "execution_prompt": "PROMPT", "exec_context": "EXECUTION_CONTEXT"}}
     RETURN_TYPES = ("IMAGE", "STRING")
     RETURN_NAMES = ("edited_frames", "window_plan")
     FUNCTION = "generate"
@@ -138,7 +139,8 @@ class H3RelayWindowedEdit:
                  prompt, window_frames="124", history_frames="18", seed=904234, steps=8,
                  cfg=1., sampler_name="er_sde", scheduler="simple", denoise=1.,
                  source_audio=None, source_count=0, window_controls="{}",
-                 unique_id=None, extra_pnginfo=None, execution_prompt=None):
+                 unique_id=None, extra_pnginfo=None, execution_prompt=None,
+                 exec_context: execution_context.ExecutionContext=None):
         from comfy_execution.graph_utils import GraphBuilder
         window, history = validate_settings(window_frames, history_frames)
         if abs(fps-24.) > 0.001:
@@ -172,7 +174,7 @@ class H3RelayWindowedEdit:
             "source_audio": None if source_audio is None else {
                 "sample_rate": source_audio["sample_rate"],
                 "sha256": removal_cache.tensor_hash(source_audio["waveform"])}}
-        config_key = removal_cache.configuration_key(source, reference_image, settings,
+        config_key = removal_cache.configuration_key(exec_context, source, reference_image, settings,
                                                       execution_prompt, unique_id)
         # Migrate pre-binding workflows, including unlocked per-window seeds.
         # Consult only the preview explicitly belonging to this workflow/node.
@@ -182,25 +184,25 @@ class H3RelayWindowedEdit:
         previous_run_id = node.get("properties", {}).get("h3_removal_preview_run")
         if previous_run_id:
             from .removal_previews import latest_run
-            old = latest_run(str(workflow.get("id", "")), str(unique_id), previous_run_id)
+            old = latest_run(exec_context, str(workflow.get("id", "")), str(unique_id), previous_run_id)
             if old:
                 previous_config = old.get("config_key")
                 if not previous_config and old.get("segments"):
                     record_id = old["segments"][0].get("record_id")
                     if record_id:
                         try:
-                            previous_config = removal_cache.metadata(cache_scope, record_id)["config_key"]
+                            previous_config = removal_cache.metadata(exec_context, cache_scope, record_id)["config_key"]
                         except ValueError:
                             # Optional old preview may have been cleaned up.
                             # Actual locked checkpoints are still checked below.
                             pass
         window_controls, controls_reset = removal_cache.controls_for_configuration(
-            window_controls, cache_scope, config_key, previous_config)
+            exec_context, window_controls, cache_scope, config_key, previous_config)
         if controls_reset:
             LOG.info("H3 edit inputs/settings changed: starting fresh windows; old checkpoints retained")
-        choices = removal_cache.plan(window_controls, cache_scope, config_key, starts, window, count, seed,
+        choices = removal_cache.plan(exec_context, window_controls, cache_scope, config_key, starts, window, count, seed,
                                      derive_seeds=True, window_plan=windows)
-        preview_run = begin_run(unique_id, extra_pnginfo, starts, window, count, seed,
+        preview_run = begin_run(exec_context, unique_id, extra_pnginfo, starts, window, count, seed,
                                 config_key=config_key, controls_reset=controls_reset,
                                 window_plan=windows, window_policy=WINDOW_POLICY)
         graph = GraphBuilder()

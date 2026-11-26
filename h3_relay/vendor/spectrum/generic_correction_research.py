@@ -10,6 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import folder_paths
+
+import execution_context
+
 from .generic_correction_evaluator import (
     CalibrationError,
     analyze_group,
@@ -51,25 +55,10 @@ class ResearchResult:
     elapsed_seconds: float
 
 
-def default_store_root() -> Path:
-    """Resolve ComfyUI's internal user cache without importing it at module load."""
-    try:
-        import folder_paths
-
-        system_directory = getattr(folder_paths, "get_system_user_directory", None)
-        if callable(system_directory):
-            base = Path(system_directory("cache"))
-        else:
-            user_directory = getattr(folder_paths, "get_user_directory", None)
-            if callable(user_directory):
-                base = Path(user_directory()) / "__cache"
-            else:
-                base = Path(folder_paths.user_directory) / "__cache"
-    except (ImportError, AttributeError, TypeError, ValueError):
-        # This fallback supports source tests and older ComfyUI revisions. In a
-        # live install folder_paths is available and the branch above is used.
-        base = Path.cwd() / "user" / "__cache"
-    return base / STORE_DIRECTORY_NAME
+def default_store_root(exec_context: execution_context.ExecutionContext) -> Path:
+    return Path(
+        folder_paths.get_system_user_directory(exec_context, "cache")
+    ) / STORE_DIRECTORY_NAME
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -539,11 +528,12 @@ def persist_and_analyze(
     block: dict[str, Any],
     *,
     root: Path | None = None,
+    exec_context: execution_context.ExecutionContext | None = None,
 ) -> ResearchResult:
     """Atomically retain one run, evaluate its group, and refresh both reports."""
     started = time.perf_counter()
     validate_blocks([block])
-    store_root = Path(root) if root is not None else default_store_root()
+    store_root = Path(root) if root is not None else default_store_root(exec_context)
     signature = compatibility_signature(block)
     group_id = _group_id(signature)
     trace = str(block["provenance"]["trace_fingerprint"])

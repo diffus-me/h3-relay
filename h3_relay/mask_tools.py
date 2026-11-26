@@ -16,9 +16,9 @@ import comfy.model_management
 import comfy.utils
 
 
-def _saved_mask_path(mask_file):
+def _saved_mask_path(mask_file, user_hash: str):
     """Validate before change detection as well as execution opens the file."""
-    root = Path(folder_paths.get_input_directory()).resolve()
+    root = Path(folder_paths.get_input_directory(user_hash)).resolve()
     try:
         path = (root / mask_file).resolve()
     except (OSError, RuntimeError) as exc:
@@ -52,16 +52,17 @@ class SavedPersonMask:
     def INPUT_TYPES(cls):
         return {'required':{'mask_file':('STRING',{'default':'person-mask.npz'}),'images':('IMAGE',),
             'source_frames':('INT',{'default':124,'min':1}),
-            'expansion_px':('INT',{'default':64,'min':0,'max':256,'tooltip':'Outward Euclidean radius at the prepared video resolution. No automatic anchor-based expansion.'})}}
+            'expansion_px':('INT',{'default':64,'min':0,'max':256,'tooltip':'Outward Euclidean radius at the prepared video resolution. No automatic anchor-based expansion.'})},
+            'hidden': {'user_hash': 'USER_HASH'}}
     RETURN_TYPES=('MASK','MASK','STRING')
     RETURN_NAMES=('expanded_person_mask','raw_person_mask','provenance')
     FUNCTION='load'
     CATEGORY='H3 Relay/mask tools'
     @classmethod
-    def IS_CHANGED(cls,mask_file,**kwargs):
-        return _mask_sha256(_saved_mask_path(mask_file))
-    def load(self,mask_file,images,source_frames,expansion_px):
-        p = _saved_mask_path(mask_file)
+    def IS_CHANGED(cls,mask_file,user_hash: str,**kwargs):
+        return _mask_sha256(_saved_mask_path(mask_file, user_hash))
+    def load(self,mask_file,images,source_frames,expansion_px,user_hash: str):
+        p = _saved_mask_path(mask_file, user_hash)
         with np.load(p,allow_pickle=False) as z:
             raw=z['mask']
             if 'present' in z and not z['present'].all():raise ValueError('Saved mask has unreviewed missing frames')
@@ -83,13 +84,13 @@ class SavedPersonMask:
 
 class SaveMaskNPZ:
     @classmethod
-    def INPUT_TYPES(cls):return {'required':{'masks':('MASK',),'filename_prefix':('STRING',{'default':'person-tail'}),'frames':('INT',{'default':5,'min':1})}}
+    def INPUT_TYPES(cls):return {'required':{'masks':('MASK',),'filename_prefix':('STRING',{'default':'person-tail'}),'frames':('INT',{'default':5,'min':1})},'hidden':{'user_hash':'USER_HASH'}}
     RETURN_TYPES=()
     FUNCTION='save'
     OUTPUT_NODE=True
     CATEGORY='H3 Relay/mask tools'
-    def save(self,masks,filename_prefix,frames):
-        root=Path(folder_paths.get_output_directory()).resolve();p=(root/(filename_prefix+'.npz')).resolve()
+    def save(self,masks,filename_prefix,frames,user_hash: str):
+        root=Path(folder_paths.get_output_directory(user_hash)).resolve();p=(root/(filename_prefix+'.npz')).resolve()
         if not p.is_relative_to(root):raise ValueError('Output outside output directory')
         if len(masks)<frames:raise ValueError('Insufficient mask frames')
         p.parent.mkdir(parents=True,exist_ok=True);np.savez_compressed(p,mask=(masks[:frames].cpu().numpy()>.5))
@@ -202,7 +203,8 @@ class RefinePersonMask:
                 "negative_coords": ("STRING", {"default": "[]"}),
                 "prior_file": ("STRING", {"default": ""}),
                 "frame": ("INT", {"default": 0, "min": 0}),
-            }
+            },
+            "hidden": {"user_hash": "USER_HASH"},
         }
 
     RETURN_TYPES = ("MASK",)
@@ -210,20 +212,20 @@ class RefinePersonMask:
     CATEGORY = "H3 Relay/mask tools"
 
     @classmethod
-    def IS_CHANGED(cls, prior_file, **kwargs):
+    def IS_CHANGED(cls, prior_file, user_hash: str, **kwargs):
         if not prior_file:
             return "no-prior"
-        return hashlib.sha256(cls.prior_path(prior_file).read_bytes()).hexdigest()
+        return hashlib.sha256(cls.prior_path(prior_file, user_hash).read_bytes()).hexdigest()
 
     @staticmethod
-    def prior_path(name):
-        root = Path(folder_paths.get_input_directory()).resolve()
+    def prior_path(name, user_hash: str):
+        root = Path(folder_paths.get_input_directory(user_hash)).resolve()
         p = (root / name).resolve()
         if not p.is_relative_to(root):
             raise ValueError("Prior mask must be a staged input")
         return p
 
-    def refine(self, model, image, positive_coords, negative_coords, prior_file, frame):
+    def refine(self, model, image, positive_coords, negative_coords, prior_file, frame, user_hash: str):
         if len(image) != 1:
             raise ValueError("Refine exactly one correction frame")
         _, h, w, _ = image.shape
@@ -251,7 +253,7 @@ class RefinePersonMask:
         }
         logits = None
         if prior_file:
-            with np.load(self.prior_path(prior_file), allow_pickle=False) as z:
+            with np.load(self.prior_path(prior_file, user_hash), allow_pickle=False) as z:
                 raw = z["mask"]
                 if raw.ndim != 3 or frame >= len(raw):
                     raise ValueError("Prior mask frame is outside the saved timeline")

@@ -187,15 +187,15 @@ def _clean_result(value: Any) -> str:
     return text
 
 
-def _asset_path(asset: Mapping[str, Any]) -> str | None:
+def _asset_path(asset: Mapping[str, Any], user_hash: str) -> str | None:
     filename = str(asset.get("filename") or "").strip()
     if not filename or os.path.isabs(filename):
         return None
     storage = str(asset.get("storage") or "input").lower()
     roots = {
-        "input": folder_paths.get_input_directory(),
-        "output": folder_paths.get_output_directory(),
-        "temp": folder_paths.get_temp_directory(),
+        "input": folder_paths.get_input_directory(user_hash),
+        "output": folder_paths.get_output_directory(user_hash),
+        "temp": folder_paths.get_temp_directory(user_hash),
     }
     root = os.path.realpath(roots.get(storage, roots["input"]))
     subfolder = str(asset.get("subfolder") or "").replace("\\", "/").strip("/")
@@ -205,7 +205,7 @@ def _asset_path(asset: Mapping[str, Any]) -> str | None:
     return candidate if os.path.isfile(candidate) else None
 
 
-def _media_parts(resources: list[Any], api_format: str) -> list[dict[str, Any]]:
+def _media_parts(resources: list[Any], api_format: str, user_hash: str) -> list[dict[str, Any]]:
     parts = []
     for resource in resources[:MAX_MEDIA]:
         if not isinstance(resource, Mapping):
@@ -215,7 +215,7 @@ def _media_parts(resources: list[Any], api_format: str) -> list[dict[str, Any]]:
         if not isinstance(asset, Mapping) or media_type not in {
                 "image", "video", "audio"}:
             continue
-        path = _asset_path(asset)
+        path = _asset_path(asset, user_hash)
         try:
             if not path or os.path.getsize(path) > MAX_MEDIA_BYTES:
                 continue
@@ -346,7 +346,7 @@ def call_direct_optimizer(api_url: str, api_key: str, model: str,
     return _clean_result(result)
 
 
-async def optimize_prompt_payload(value: Any) -> dict[str, str]:
+async def optimize_prompt_payload(value: Any, user_hash: str) -> dict[str, str]:
     if not isinstance(value, Mapping):
         raise ValueError("Prompt optimizer request must contain a JSON object.")
     api_format = str(value.get("api_format") or "openai").strip().lower()
@@ -366,7 +366,7 @@ async def optimize_prompt_payload(value: Any) -> dict[str, str]:
     user_prompt = build_direct_optimizer_prompt(instruction, context)
     resources = value.get("resources") if isinstance(
         value.get("resources"), list) else []
-    media_parts = _media_parts(resources, api_format) if (
+    media_parts = _media_parts(resources, api_format, user_hash) if (
         value.get("allow_media") is True) else []
     result = await asyncio.to_thread(
         call_direct_optimizer, api_url, api_key, model, api_format, user_prompt,

@@ -1,5 +1,8 @@
 """Source-aligned editing on H3's frame grid, with incremental window previews."""
 from __future__ import annotations
+
+import execution_context
+
 from .planning import WINDOW_SIZES, validate_window_size, window_starts
 
 
@@ -14,40 +17,43 @@ class H3RelayGreenMask:
         return {"required": {"images": ("IMAGE", {"lazy": True}), "mask": ("MASK", {"lazy": True}),
                 "expand_pixels": ("INT", {"default": 5, "min": 0, "max": 64})},
                 "hidden": {"unique_id": "UNIQUE_ID", "extra_pnginfo": "EXTRA_PNGINFO",
-                           "execution_prompt": "PROMPT"}}
+                           "execution_prompt": "PROMPT", "exec_context": "EXECUTION_CONTEXT"}}
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "apply"
     CATEGORY = "H3 Relay/person remover"
 
     @classmethod
-    def IS_CHANGED(cls, expand_pixels=5, execution_prompt=None, unique_id=None, **kwargs):
+    def IS_CHANGED(cls, expand_pixels=5, execution_prompt=None, unique_id=None,
+                   exec_context: execution_context.ExecutionContext=None, **kwargs):
         from .removal_inputs import signature
         # Prepared-mask identity also participates in ComfyUI's cache key.
         # Unknown mutable upstream graphs must be evaluated normally.
-        return signature(execution_prompt, unique_id, expand_pixels) or float("nan")
+        return signature(exec_context, execution_prompt, unique_id, expand_pixels) or float("nan")
 
     def check_lazy_status(self, images=None, mask=None, expand_pixels=5,
-                          unique_id=None, extra_pnginfo=None, execution_prompt=None):
+                          unique_id=None, extra_pnginfo=None, execution_prompt=None,
+                          exec_context: execution_context.ExecutionContext=None):
         if execution_prompt:
             from . import removal_cache, removal_inputs
             scope = removal_cache.scope_key(unique_id, extra_pnginfo)
-            key = removal_inputs.signature(execution_prompt, unique_id, expand_pixels)
-            if removal_inputs.available(scope, key):
+            key = removal_inputs.signature(exec_context, execution_prompt, unique_id, expand_pixels)
+            if removal_inputs.available(exec_context, scope, key):
                 return []
         return [k for k, v in (("images", images), ("mask", mask)) if v is None]
 
-    def apply(self, images, mask, expand_pixels, unique_id=None, extra_pnginfo=None, execution_prompt=None):
+    def apply(self, images, mask, expand_pixels, unique_id=None, extra_pnginfo=None,
+              execution_prompt=None, exec_context: execution_context.ExecutionContext=None):
         import torch
         import torch.nn.functional as F
         key = None
         if execution_prompt:
             from . import removal_cache, removal_inputs
             scope = removal_cache.scope_key(unique_id, extra_pnginfo)
-            key = removal_inputs.signature(execution_prompt, unique_id, expand_pixels)
-            if removal_inputs.available(scope, key):
+            key = removal_inputs.signature(exec_context, execution_prompt, unique_id, expand_pixels)
+            if removal_inputs.available(exec_context, scope, key):
                 import logging
                 logging.info("H3 Person Remover: restored prepared mask %s; SAM inputs skipped", key)
-                return (removal_inputs.load(scope, key),)
+                return (removal_inputs.load(exec_context, scope, key),)
         if tuple(mask.shape) != tuple(images.shape[:3]):
             raise ValueError("Provide one aligned mask per source frame at the same resolution")
         mask = mask.to(device=images.device) > 0.5
@@ -57,7 +63,7 @@ class H3RelayGreenMask:
         result = images.clone()
         result[mask] = torch.tensor([0., 1., 0.], device=images.device, dtype=images.dtype)
         if key:
-            removal_inputs.save(scope, key, result)
+            removal_inputs.save(exec_context, scope, key, result)
         return (result,)
 
 
@@ -126,14 +132,16 @@ class H3RelayRemovalAppend:
                              "cache_scope": ("STRING", {"default": ""}),
                              "config_key": ("STRING", {"default": ""}),
                              "window_seed": ("STRING", {"default": "0"}),
-                             "reuse_record": ("STRING", {"default": ""})}}
+                             "reuse_record": ("STRING", {"default": ""})},
+                "hidden": {"exec_context": "EXECUTION_CONTEXT"}}
     RETURN_TYPES = ("H3_REMOVAL_STATE", "IMAGE", "AUDIO")
     FUNCTION = "append"
     CATEGORY = "H3 Relay/internal"
 
     def append(self, frames, audio, start, source_count, previous=None,
                window_frames=22, preview_run="", window_index=0,
-               cache_scope="", config_key="", window_seed="0", reuse_record="", window_metadata=None):
+               cache_scope="", config_key="", window_seed="0", reuse_record="", window_metadata=None,
+               exec_context: execution_context.ExecutionContext=None):
         import torch
         import torch.nn.functional as F
         window_frames = validate_window_size(window_frames)
@@ -148,8 +156,8 @@ class H3RelayRemovalAppend:
         record = None
         if cache_scope:
             from . import removal_cache
-            record = (removal_cache.metadata(cache_scope, reuse_record) if reuse_record else
-                      removal_cache.save(cache_scope, config_key, window_index, start, window_frames,
+            record = (removal_cache.metadata(exec_context, cache_scope, reuse_record) if reuse_record else
+                      removal_cache.save(exec_context, cache_scope, config_key, window_index, start, window_frames,
                                          source_count, window_seed, records, frames, audio,
                                          window_metadata=window_metadata))
             if record["config_key"] != config_key or record["previous_records"] != records:
@@ -157,7 +165,7 @@ class H3RelayRemovalAppend:
         if preview_run:
             # This completes before the dependent continuation can start.
             from .removal_previews import publish_window
-            publish_window(preview_run, window_index, frames[:end - start], start, retained,
+            publish_window(exec_context, preview_run, window_index, frames[:end - start], start, retained,
                            record=record, reused=bool(reuse_record))
         origin_sample = round(start * rate / 24)
         samples = round((start + window_frames) * rate / 24) - origin_sample
@@ -186,14 +194,16 @@ class H3RelayRemovalRestore:
     @classmethod
     def INPUT_TYPES(cls):
         return {"required": {"cache_scope": ("STRING",), "record_id": ("STRING",),
-                             "config_key": ("STRING",)}}
+                             "config_key": ("STRING",)},
+                "hidden": {"exec_context": "EXECUTION_CONTEXT"}}
     RETURN_TYPES = ("IMAGE", "AUDIO")
     FUNCTION = "restore"
     CATEGORY = "H3 Relay/internal"
 
-    def restore(self, cache_scope, record_id, config_key):
+    def restore(self, cache_scope, record_id, config_key,
+                exec_context: execution_context.ExecutionContext):
         from .removal_cache import load
-        return load(cache_scope, record_id, config_key)
+        return load(exec_context, cache_scope, record_id, config_key)
 
 
 class H3RelayPersonRemover:
@@ -217,7 +227,7 @@ class H3RelayPersonRemover:
                            "The relay always carries 18 generated history frames."}),
             "window_controls": ("STRING", {"default": "{}"}),
         }, "hidden": {"unique_id": "UNIQUE_ID", "extra_pnginfo": "EXTRA_PNGINFO",
-                       "execution_prompt": "PROMPT"}}
+                       "execution_prompt": "PROMPT", "exec_context": "EXECUTION_CONTEXT"}}
     RETURN_TYPES = ("IMAGE", "AUDIO")
     RETURN_NAMES = ("clean_frames", "generated_audio")
     FUNCTION = "generate"
@@ -225,7 +235,8 @@ class H3RelayPersonRemover:
 
     def generate(self, model, clip, video_vae, audio_vae, masked_source, clean_first_frame,
                  fps, prompt, seed, steps, window_frames="22", window_controls="{}",
-                 unique_id=None, extra_pnginfo=None, execution_prompt=None):
+                 unique_id=None, extra_pnginfo=None, execution_prompt=None,
+                 exec_context: execution_context.ExecutionContext=None):
         from comfy_execution.graph_utils import GraphBuilder
         window_frames = validate_window_size(window_frames)
         count, height, width, channels = masked_source.shape
@@ -238,20 +249,20 @@ class H3RelayPersonRemover:
         starts = window_starts(count, window_frames)
         from . import removal_cache
         cache_scope = removal_cache.scope_key(unique_id, extra_pnginfo)
-        config_key = removal_cache.configuration_key(masked_source, clean_first_frame,
+        config_key = removal_cache.configuration_key(exec_context, masked_source, clean_first_frame,
             {"fps": fps, "prompt": prompt, "steps": steps, "window_frames": window_frames,
              "master_seed": str(seed), "seed_scheme": removal_cache.SEED_SCHEME},
             execution_prompt, unique_id)
         window_controls, controls_reset = removal_cache.controls_for_configuration(
-            window_controls, cache_scope, config_key)
-        choices = removal_cache.plan(window_controls, cache_scope, config_key, starts, window_frames, count, seed,
+            exec_context, window_controls, cache_scope, config_key)
+        choices = removal_cache.plan(exec_context, window_controls, cache_scope, config_key, starts, window_frames, count, seed,
                                      derive_seeds=True)
         import logging
         logging.info("H3 Person Remover: Qwen encoder load device=%s; locked windows=%d/%d",
                      getattr(getattr(clip, "patcher", None), "load_device", "unknown"),
                      sum(bool(c["record_id"]) for c in choices), len(starts))
         from .removal_previews import begin_run
-        preview_run = begin_run(unique_id, extra_pnginfo, starts, window_frames, count, seed,
+        preview_run = begin_run(exec_context, unique_id, extra_pnginfo, starts, window_frames, count, seed,
                                 config_key=config_key, controls_reset=controls_reset)
         graph = GraphBuilder()
         sampler = graph.node("KSamplerSelect", sampler_name="er_sde")

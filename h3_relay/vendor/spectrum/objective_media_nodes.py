@@ -13,6 +13,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+import execution_context
 
 from .objective_media import (
     ObjectiveMediaError,
@@ -91,7 +92,7 @@ _ROLE_KEYS = {
 }
 
 _PENDING_LOCK = threading.RLock()
-_PENDING_CAPTURES: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_PENDING_CAPTURES: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 
 
 def _format_bytes(value: int | None) -> str:
@@ -1099,30 +1100,56 @@ def _media_nbytes(media: dict[str, Any]) -> int:
     return total
 
 
-def _pending_bytes_locked() -> int:
-    return sum(int(entry["bytes"]) for entry in _PENDING_CAPTURES.values())
+def _pending_key(
+    exec_context: execution_context.ExecutionContext, benchmark_id: str
+) -> tuple[str, str]:
+    return exec_context.user_hash, str(benchmark_id).strip()
+
+
+def _pending_bytes_locked(user_hash: str) -> int:
+    return sum(
+        int(entry["bytes"])
+        for (owner, _), entry in _PENDING_CAPTURES.items()
+        if owner == user_hash
+    )
 
 
 def clear_pending_objective_media(
+    exec_context: execution_context.ExecutionContext,
     benchmark_id: str | None = None,
 ) -> tuple[str, ...]:
+    user_hash = exec_context.user_hash
     with _PENDING_LOCK:
         if benchmark_id is None:
-            released = tuple(_PENDING_CAPTURES.keys())
-            _PENDING_CAPTURES.clear()
+            released = tuple(
+                benchmark
+                for owner, benchmark in _PENDING_CAPTURES
+                if owner == user_hash
+            )
+            for key in tuple(_PENDING_CAPTURES):
+                if key[0] == user_hash:
+                    del _PENDING_CAPTURES[key]
             return released
-        key = str(benchmark_id).strip()
+        key = (user_hash, str(benchmark_id).strip())
         if key in _PENDING_CAPTURES:
             del _PENDING_CAPTURES[key]
-            return (key,)
+            return (key[1],)
         return ()
 
 
-def pending_objective_media_state() -> dict[str, Any]:
+def pending_objective_media_state(
+    exec_context: execution_context.ExecutionContext,
+) -> dict[str, Any]:
+    user_hash = exec_context.user_hash
     with _PENDING_LOCK:
+        captures = {
+            benchmark: entry
+            for (owner, benchmark), entry in _PENDING_CAPTURES.items()
+            if owner == user_hash
+        }
         return {
-            "benchmark_count": len(_PENDING_CAPTURES),
-            "total_bytes": _pending_bytes_locked(),
+            "benchmark_count": len(captures),
+            "total_bytes": _pending_bytes_locked(user_hash),
             "benchmarks": {
                 benchmark_id: {
                     "roles": sorted(entry["roles"]),
@@ -1131,13 +1158,13 @@ def pending_objective_media_state() -> dict[str, Any]:
                         entry["source_video_metadata"]
                     ),
                 }
-                for benchmark_id, entry in _PENDING_CAPTURES.items()
+                for benchmark_id, entry in captures.items()
             },
         }
 
 
 def _evict_for_capture_locked(
-    benchmark_id: str,
+    key: tuple[str, str],
     extra_bytes: int,
     *,
     creating: bool,
@@ -1151,13 +1178,17 @@ def _evict_for_capture_locked(
     evicted: list[str] = []
     while True:
         benchmark_overflow = (
-            len(_PENDING_CAPTURES) + int(creating) > MAX_PENDING_BENCHMARKS
+            sum(owner == key[0] for owner, _ in _PENDING_CAPTURES)
+            + int(creating) > MAX_PENDING_BENCHMARKS
         )
-        byte_overflow = _pending_bytes_locked() + extra_bytes > MAX_PENDING_BYTES
+        byte_overflow = (
+            _pending_bytes_locked(key[0]) + extra_bytes > MAX_PENDING_BYTES
+        )
         if not benchmark_overflow and not byte_overflow:
             break
         victim = next(
-            (key for key in _PENDING_CAPTURES if key != benchmark_id),
+            (candidate for candidate in _PENDING_CAPTURES
+             if candidate[0] == key[0] and candidate != key),
             None,
         )
         if victim is None:
@@ -1166,7 +1197,7 @@ def _evict_for_capture_locked(
                 "budget; clear/restart the pending benchmark or reduce media size"
             )
         del _PENDING_CAPTURES[victim]
-        evicted.append(victim)
+        evicted.append(victim[1])
     return evicted
 
 
@@ -1247,8 +1278,11 @@ def _summary_from_report(report: dict[str, Any], persisted) -> str:
     return "\n".join(summary_lines)
 
 
-def _persist_report(report: dict[str, Any]) -> tuple[str, str, str, str, str]:
-    persisted = persist_objective_report(report)
+def _persist_report(
+    exec_context: execution_context.ExecutionContext,
+    report: dict[str, Any],
+) -> tuple[str, str, str, str, str]:
+    persisted = persist_objective_report(report, exec_context=exec_context)
     summary = _summary_from_report(report, persisted)
     print(summary)
     return (
@@ -1261,6 +1295,7 @@ def _persist_report(report: dict[str, Any]) -> tuple[str, str, str, str, str]:
 
 
 def _evaluate_and_persist(
+    exec_context: execution_context.ExecutionContext,
     reference_video,
     legacy_video,
     candidate_video,
@@ -1287,10 +1322,11 @@ def _evaluate_and_persist(
         candidate_audio=candidate_audio,
         chunk_size=int(frame_chunk_size),
     )
-    return _persist_report(report)
+    return _persist_report(exec_context, report)
 
 
 def _evaluate_and_persist_sequential(
+    exec_context: execution_context.ExecutionContext,
     reference_video,
     legacy_video,
     candidate_video,
@@ -1329,7 +1365,7 @@ def _evaluate_and_persist_sequential(
     )
     persistence_started = time.perf_counter()
     try:
-        result = _persist_report(report)
+        result = _persist_report(exec_context, report)
     except Exception:
         LOG.exception(
             "Spectrum H3 objective sequential report persistence failed: "
@@ -1450,6 +1486,7 @@ class SpectrumH3ObjectiveQualityCompare:
                 "legacy_audio": ("AUDIO",),
                 "candidate_audio": ("AUDIO",),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING", "STRING")
@@ -1482,9 +1519,11 @@ class SpectrumH3ObjectiveQualityCompare:
         reference_audio=None,
         legacy_audio=None,
         candidate_audio=None,
+        exec_context:execution_context.ExecutionContext=None,
     ):
         provenance = _parse_provenance(provenance_json)
         return _evaluate_and_persist(
+            exec_context,
             reference_video,
             legacy_video,
             candidate_video,
@@ -1513,7 +1552,8 @@ class SpectrumH3ObjectiveStagedQualityCompare:
                 "seed": direct["seed"],
                 "provenance_json": direct["provenance_json"],
                 "frame_chunk_size": direct["frame_chunk_size"],
-            }
+            },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = SpectrumH3ObjectiveQualityCompare.RETURN_TYPES
@@ -1537,6 +1577,7 @@ class SpectrumH3ObjectiveStagedQualityCompare:
         seed,
         provenance_json,
         frame_chunk_size,
+        exec_context:execution_context.ExecutionContext=None,
     ):
         return SpectrumH3ObjectiveQualityCompare().compare(
             reference_media["video"],
@@ -1550,6 +1591,7 @@ class SpectrumH3ObjectiveStagedQualityCompare:
             reference_audio=reference_media.get("audio"),
             legacy_audio=legacy_media.get("audio"),
             candidate_audio=candidate_media.get("audio"),
+            exec_context=exec_context,
         )
 
 
@@ -1619,6 +1661,7 @@ class SpectrumH3ObjectiveSequentialCapture:
                 ),
             },
             "optional": {"audio": ("AUDIO",)},
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = SpectrumH3ObjectiveQualityCompare.RETURN_TYPES
@@ -1651,6 +1694,7 @@ class SpectrumH3ObjectiveSequentialCapture:
         frame_chunk_size,
         reset_before_capture=False,
         audio=None,
+        exec_context:execution_context.ExecutionContext=None,
     ):
         capture_started = time.perf_counter()
         try:
@@ -1665,6 +1709,7 @@ class SpectrumH3ObjectiveSequentialCapture:
                 frame_chunk_size,
                 reset_before_capture=reset_before_capture,
                 audio=audio,
+                exec_context=exec_context,
                 capture_started=capture_started,
             )
         except Exception as exc:
@@ -1709,6 +1754,7 @@ class SpectrumH3ObjectiveSequentialCapture:
         frame_chunk_size,
         reset_before_capture=False,
         audio=None,
+        exec_context:execution_context.ExecutionContext=None,
         *,
         capture_started: float | None = None,
     ):
@@ -1724,6 +1770,7 @@ class SpectrumH3ObjectiveSequentialCapture:
         benchmark_key = str(benchmark_id).strip()
         if not benchmark_key:
             raise ObjectiveMediaError("benchmark_id must be non-empty")
+        pending_key = _pending_key(exec_context, benchmark_key)
         role_key = _ROLE_KEYS.get(str(role))
         if role_key is None:
             raise ObjectiveMediaError(f"unknown objective-media role: {role}")
@@ -1780,7 +1827,7 @@ class SpectrumH3ObjectiveSequentialCapture:
         # cannot jointly exceed a preflight computed from stale pending state.
         with _PENDING_LOCK:
             if bool(reset_before_capture):
-                released = _PENDING_CAPTURES.pop(benchmark_key, None)
+                released = _PENDING_CAPTURES.pop(pending_key, None)
                 _capture_log(
                     "reset_before_capture",
                     started=capture_started,
@@ -1792,7 +1839,7 @@ class SpectrumH3ObjectiveSequentialCapture:
                         else _format_bytes(0)
                     ),
                 )
-            existing = _PENDING_CAPTURES.get(benchmark_key)
+            existing = _PENDING_CAPTURES.get(pending_key)
             _validate_existing_capture(
                 existing,
                 benchmark_key=benchmark_key,
@@ -1803,7 +1850,7 @@ class SpectrumH3ObjectiveSequentialCapture:
                 chunk_value=chunk_value,
                 source_topology=source_topology,
             )
-            existing_pending_bytes = _pending_bytes_locked()
+            existing_pending_bytes = _pending_bytes_locked(exec_context.user_hash)
             estimate = _estimate_sequential_memory(
                 video,
                 audio,
@@ -1909,7 +1956,7 @@ class SpectrumH3ObjectiveSequentialCapture:
                 )
             creating = existing is None
             evicted = _evict_for_capture_locked(
-                benchmark_key,
+                pending_key,
                 staged_bytes,
                 creating=creating,
             )
@@ -1932,26 +1979,30 @@ class SpectrumH3ObjectiveSequentialCapture:
                     "roles": {},
                     "bytes": 0,
                 }
-                _PENDING_CAPTURES[benchmark_key] = existing
+                _PENDING_CAPTURES[pending_key] = existing
             existing["roles"][role_key] = staged
             existing["bytes"] = int(existing["bytes"]) + staged_bytes
-            _PENDING_CAPTURES.move_to_end(benchmark_key)
+            _PENDING_CAPTURES.move_to_end(pending_key)
             if set(existing["roles"]) == {"R", "A", "B"}:
-                completed = _PENDING_CAPTURES.pop(benchmark_key)
+                completed = _PENDING_CAPTURES.pop(pending_key)
             else:
                 pending = [
                     key
                     for key in ("R", "A", "B")
                     if key not in existing["roles"]
                 ]
-                total_gib = _pending_bytes_locked() / 1024**3
+                total_gib = (
+                    _pending_bytes_locked(exec_context.user_hash) / 1024**3
+                )
             _capture_log(
                 "pending_store_end",
                 started=capture_started,
                 benchmark=benchmark_key,
                 role=role_key,
                 triad_complete=completed is not None,
-                pending_total=_format_bytes(_pending_bytes_locked()),
+                pending_total=_format_bytes(
+                    _pending_bytes_locked(exec_context.user_hash)
+                ),
                 rss=_format_bytes(_process_rss_bytes()),
             )
 
@@ -1996,6 +2047,7 @@ class SpectrumH3ObjectiveSequentialCapture:
         )
         try:
             result = _evaluate_and_persist_sequential(
+                exec_context,
                 roles["R"]["video"],
                 roles["A"]["video"],
                 roles["B"]["video"],
@@ -2047,7 +2099,8 @@ class SpectrumH3ObjectiveCaptureReset:
                     ["benchmark", "all"],
                     {"default": "benchmark"},
                 ),
-            }
+            },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("STRING",)
@@ -2064,8 +2117,9 @@ class SpectrumH3ObjectiveCaptureReset:
     def IS_CHANGED(cls, **kwargs):
         return float("nan")
 
-    def clear(self, benchmark_id, scope):
+    def clear(self, benchmark_id, scope, exec_context:execution_context.ExecutionContext=None,):
         released = clear_pending_objective_media(
+            exec_context,
             None if str(scope) == "all" else str(benchmark_id)
         )
         summary = (

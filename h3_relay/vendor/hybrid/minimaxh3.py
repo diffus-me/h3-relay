@@ -62,6 +62,7 @@ from safetensors import safe_open
 import comfy.sd
 import comfy.utils
 import folder_paths
+import execution_context
 
 
 # ---------------------------------------------------------------------------
@@ -427,14 +428,16 @@ def load_minimax_h3_hybrid(
 # ComfyUI node
 # ---------------------------------------------------------------------------
 
-def _diffusion_model_filenames() -> list[str]:
+def _diffusion_model_filenames(
+    exec_context: execution_context.ExecutionContext,
+) -> list[str]:
     """List the contents of the 'diffusion_models' folder, sorted by
     modification time (the same convention UNETLoader uses)."""
     try:
-        return folder_paths.get_filename_list("diffusion_models")
+        return folder_paths.get_filename_list(exec_context, "diffusion_models")
     except Exception:
         # Fallback to alphabetical if a future ComfyUI renames the helper.
-        return sorted(folder_paths.get_filename_list("diffusion_models", sort_by_modified=False))
+        return sorted(folder_paths.get_filename_list(exec_context, "diffusion_models", sort_by_modified=False))
 
 
 class MiniMaxH3HybridLoader:
@@ -447,8 +450,8 @@ class MiniMaxH3HybridLoader:
     """
 
     @classmethod
-    def INPUT_TYPES(cls):
-        files = _diffusion_model_filenames()
+    def INPUT_TYPES(cls, exec_context: execution_context.ExecutionContext):
+        files = _diffusion_model_filenames(exec_context)
         return {
             "required": {
                 "base_model":      (files, {"tooltip": "Primary checkpoint -- every tensor starts here."}),
@@ -493,6 +496,7 @@ class MiniMaxH3HybridLoader:
                 "weight_dtype":    (["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"], {"default": "default", "advanced": True, "tooltip":
                     "Same meaning as the stock 'Load Diffusion Model' node. Leave 'default' unless you know what you are doing."}),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("MODEL",)
@@ -511,9 +515,10 @@ class MiniMaxH3HybridLoader:
     def load_hybrid(self, base_model, overlay_model, overlay_preset,
                     block_range_start=0, block_range_end=49,
                     final_adaln_from_overlay=False,
-                    custom_overlays="", custom_base="", weight_dtype="default"):
-        base_path = folder_paths.get_full_path_or_raise("diffusion_models", base_model)
-        overlay_path = folder_paths.get_full_path_or_raise("diffusion_models", overlay_model)
+                    custom_overlays="", custom_base="", weight_dtype="default",
+                    exec_context: execution_context.ExecutionContext=None):
+        base_path = folder_paths.get_full_path_or_raise(exec_context, "diffusion_models", base_model)
+        overlay_path = folder_paths.get_full_path_or_raise(exec_context, "diffusion_models", overlay_model)
         co = custom_overlays.strip() or None
         cb = custom_base.strip() or None
         patcher = load_minimax_h3_hybrid(

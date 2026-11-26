@@ -7,6 +7,9 @@ from pathlib import Path
 import re
 import uuid
 
+import execution_context
+import folder_paths
+
 CACHE_VERSION = 1
 MAX_SEED = 0xffffffffffffffff
 SEED_SCHEME = "h3-window-seed-increment-v2"
@@ -20,9 +23,8 @@ def window_seed(master_seed, index):
     return (master_seed + index) & MAX_SEED
 
 
-def root():
-    import folder_paths
-    directory = Path(folder_paths.get_output_directory()) / "__h3_removal_cache"
+def root(exec_context: execution_context.ExecutionContext):
+    directory = Path(folder_paths.get_output_directory(exec_context.user_hash)) / "__h3_removal_cache"
     directory.mkdir(parents=True, exist_ok=True)
     return directory
 
@@ -55,9 +57,8 @@ def is_graph_link(value, graph):
             and value[0] in graph)
 
 
-def configuration_key(source, anchor, settings, execution_prompt, node_id):
+def configuration_key(exec_context: execution_context.ExecutionContext, source, anchor, settings, execution_prompt, node_id):
     """Hash actual pixels plus the model/encoder/VAE ancestry and file versions."""
-    import folder_paths
     graph = execution_prompt or {}
     fields = {"unet_name": "diffusion_models", "clip_name": "text_encoders",
               "vae_name": "vae", "lora_name": "loras", "ckpt_name": "checkpoints"}
@@ -74,7 +75,7 @@ def configuration_key(source, anchor, settings, execution_prompt, node_id):
         for field, category in fields.items():
             name = node["inputs"].get(field)
             if isinstance(name, str):
-                path = folder_paths.get_full_path(category, name)
+                path = folder_paths.get_full_path(exec_context, category, name)
                 if path:
                     stat = Path(path).stat()
                     versions[field] = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
@@ -87,18 +88,18 @@ def configuration_key(source, anchor, settings, execution_prompt, node_id):
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _directory(scope):
+def _directory(exec_context: execution_context.ExecutionContext, scope):
     if not re.fullmatch(r"[0-9a-f]{64}", scope):
         raise ValueError("Invalid window cache scope")
-    directory = root() / "windows" / scope
+    directory = root(exec_context) / "windows" / scope
     directory.mkdir(parents=True, exist_ok=True)
     return directory
 
 
-def _record_path(scope, record_id, suffix):
+def _record_path(exec_context: execution_context.ExecutionContext, scope, record_id, suffix):
     if not re.fullmatch(r"[0-9a-f]{32}", record_id):
         raise ValueError("Invalid window checkpoint ID")
-    return _directory(scope) / (record_id + suffix)
+    return _directory(exec_context, scope) / (record_id + suffix)
 
 
 def file_hash(path):
@@ -109,8 +110,8 @@ def file_hash(path):
     return digest.hexdigest()
 
 
-def metadata(scope, record_id):
-    path = _record_path(scope, record_id, ".json")
+def metadata(exec_context: execution_context.ExecutionContext, scope, record_id):
+    path = _record_path(exec_context, scope, record_id, ".json")
     if not path.is_file():
         raise ValueError("Saved window is unavailable on this server. Unlock it and render again.")
     data = json.loads(path.read_text())
@@ -119,10 +120,10 @@ def metadata(scope, record_id):
     return data
 
 
-def save(scope, config_key, index, start, window_frames, source_count, seed, previous_records, frames, audio, window_metadata=None):
+def save(exec_context: execution_context.ExecutionContext, scope, config_key, index, start, window_frames, source_count, seed, previous_records, frames, audio, window_metadata=None):
     import torch
     record_id = uuid.uuid4().hex
-    path = _record_path(scope, record_id, ".pt")
+    path = _record_path(exec_context, scope, record_id, ".pt")
     temporary = path.with_suffix(".part")
     frames = frames.detach().cpu().contiguous().clone()
     waveform = audio["waveform"].detach().cpu().contiguous().clone()
@@ -134,26 +135,26 @@ def save(scope, config_key, index, start, window_frames, source_count, seed, pre
             "frames_sha256": tensor_hash(frames)}
     if window_metadata is not None:
         data["window_metadata"] = window_metadata
-    path = _record_path(scope, record_id, ".json")
+    path = _record_path(exec_context, scope, record_id, ".json")
     temporary = path.with_suffix(".part")
     temporary.write_text(json.dumps(data), encoding="utf-8")
     temporary.replace(path)
     return data
 
 
-def load(scope, record_id, config_key):
+def load(exec_context: execution_context.ExecutionContext, scope, record_id, config_key):
     import torch
-    data = metadata(scope, record_id)
+    data = metadata(exec_context, scope, record_id)
     if data["config_key"] != config_key:
         raise ValueError("Locked windows use different inputs or settings. Unlock them before rendering.")
-    path = _record_path(scope, record_id, ".pt")
+    path = _record_path(exec_context, scope, record_id, ".pt")
     if not path.is_file() or file_hash(path) != data["sha256"]:
         raise ValueError("Saved window is missing or damaged. Unlock it and render again.")
     payload = torch.load(path, map_location="cpu", weights_only=True)
     return payload["frames"], {"waveform": payload["waveform"], "sample_rate": payload["sample_rate"]}
 
 
-def controls_for_configuration(controls, scope, config_key, previous_config_key=None):
+def controls_for_configuration(exec_context: execution_context.ExecutionContext, controls, scope, config_key, previous_config_key=None):
     """Start a fresh set on changed inputs; keep strict checkpoint validation.
 
     The config hashes actual prepared pixels/audio, references and model/settings.
@@ -171,7 +172,7 @@ def controls_for_configuration(controls, scope, config_key, previous_config_key=
         if not isinstance(item, dict):
             raise ValueError("Invalid window control entry")
         if not changed and item.get("locked") and item.get("record_id"):
-            record = metadata(scope, item["record_id"])
+            record = metadata(exec_context, scope, item["record_id"])
             changed |= record["config_key"] != config_key
     if changed:
         data = {"windows": {}}
@@ -179,7 +180,7 @@ def controls_for_configuration(controls, scope, config_key, previous_config_key=
     return json.dumps(data), changed
 
 
-def plan(controls, scope, config_key, starts, window_frames, source_count, base_seed,
+def plan(exec_context: execution_context.ExecutionContext, controls, scope, config_key, starts, window_frames, source_count, base_seed,
          derive_seeds=False, window_plan=None):
     """Only a contiguous prefix can be locked: later windows depend on earlier ones."""
     if len(controls) > 131072:
@@ -204,7 +205,7 @@ def plan(controls, scope, config_key, starts, window_frames, source_count, base_
         if record_id:
             if unlocked:
                 raise ValueError("Lock earlier windows first. A changed window invalidates all later windows.")
-            record = metadata(scope, record_id)
+            record = metadata(exec_context, scope, record_id)
             expected = {"config_key": config_key, "index": index, "start": start,
                         "window_frames": window_plan[index]["window_frames"] if window_plan is not None else window_frames,
                         "source_count": source_count, "previous_records": previous_records}

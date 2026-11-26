@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import execution_context
 
 import torch
 import torch.nn.functional as F
@@ -269,12 +270,14 @@ class H3RelayAppendWindow:
     def INPUT_TYPES(cls):
         return {"required": {"frames": ("IMAGE",), "window": ("H3_RELAY_WINDOW",)},
                 "optional": {"previous": ("H3_RELAY_WINDOW_STATE",), "audio": ("AUDIO",),
-                             "initial_history": ("IMAGE",), "initial_history_audio": ("AUDIO",)}}
+                             "initial_history": ("IMAGE",), "initial_history_audio": ("AUDIO",)},
+                "hidden": {"exec_context": "EXECUTION_CONTEXT"}}
     RETURN_TYPES = ("H3_RELAY_WINDOW_STATE",)
     FUNCTION = "append"
     CATEGORY = "H3 Relay/timeline"
 
-    def append(self, frames, window, previous=None, audio=None, initial_history=None, initial_history_audio=None):
+    def append(self, frames, window, previous=None, audio=None, initial_history=None,
+               initial_history_audio=None, exec_context: execution_context.ExecutionContext=None):
         start, end, size = (window[k] for k in ("source_start", "source_end_exclusive", "window_frames"))
         prefix = previous["frames"] if previous is not None else initial_history
         retained = len(prefix) if prefix is not None else 0
@@ -286,18 +289,18 @@ class H3RelayAppendWindow:
             frames = torch.cat((frames, frames[-1:]))
         if len(frames) != size:
             raise ValueError(f"Expected {size} decoded frames, received {len(frames)}")
-        checkpoint = window.get("checkpoint")
+        # checkpoint = window.get("checkpoint")
         record = None
-        if checkpoint:
-            from . import removal_cache, removal_previews
-            if audio is None:
-                raise ValueError("Checkpointed windows require decoded audio for reproducible continuation")
-            record = removal_cache.save(checkpoint["scope"], checkpoint["config_key"], window["index"],
-                start, size, window["source_frames"], window["seed"],
-                previous.get("records", []) if previous else [], frames, audio,
-                window_metadata=checkpoint["window_metadata"])
-            removal_previews.publish_window(checkpoint["run_id"], window["index"], frames,
-                                            start, overlap, record=record)
+        # if checkpoint:
+        #     from . import removal_cache, removal_previews
+        #     if audio is None:
+        #         raise ValueError("Checkpointed windows require decoded audio for reproducible continuation")
+        #     record = removal_cache.save(exec_context, checkpoint["scope"], checkpoint["config_key"], window["index"],
+        #         start, size, window["source_frames"], window["seed"],
+        #         previous.get("records", []) if previous else [], frames, audio,
+        #         window_metadata=checkpoint["window_metadata"])
+        #     removal_previews.publish_window(exec_context, checkpoint["run_id"], window["index"], frames,
+        #                                     start, overlap, record=record)
         frames = frames[overlap:end-start].cpu()
         if prefix is not None:
             frames = torch.cat((prefix.cpu(), frames))

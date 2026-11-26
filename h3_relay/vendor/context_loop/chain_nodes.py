@@ -32,6 +32,7 @@ from datetime import datetime
 from fractions import Fraction
 from typing import Any
 
+import execution_context
 import folder_paths
 
 from ... import cache as relay_cache
@@ -1787,19 +1788,19 @@ def _normalize_plan(
     return plan
 
 
-def _output_root() -> str:
-    return os.path.abspath(folder_paths.get_output_directory())
+def _output_root(exec_context: execution_context.ExecutionContext) -> str:
+    return os.path.abspath(folder_paths.get_output_directory(exec_context.user_hash))
 
 
-def _input_root() -> str:
-    return os.path.abspath(folder_paths.get_input_directory())
+def _input_root(exec_context: execution_context.ExecutionContext) -> str:
+    return os.path.abspath(folder_paths.get_input_directory(exec_context.user_hash))
 
 
-def _run_dir(plan: dict[str, Any]) -> str:
+def _run_dir(exec_context: execution_context.ExecutionContext, plan: dict[str, Any]) -> str:
     run_name = _safe_name(plan["run_name"], "h3_chain")
-    cached = relay_cache.cache_path("h3_chains", run_name)
+    cached = relay_cache.cache_path(exec_context, "h3_chains", run_name)
     legacy = os.path.abspath(os.path.join(
-        _output_root(), "h3_chains", run_name
+        _output_root(exec_context), "h3_chains", run_name
     ))
     if os.path.isdir(cached) or not os.path.isdir(legacy):
         return cached
@@ -1847,11 +1848,13 @@ def _launch_directory(path: str) -> tuple[bool, str | None]:
         return False, str(exc)
 
 
-def _open_run_output_directory(run_name: Any) -> dict[str, Any]:
+def _open_run_output_directory(
+    exec_context: execution_context.ExecutionContext, run_name: Any
+) -> dict[str, Any]:
     normalized = _safe_name(run_name, "")
     if not normalized:
         raise ValueError("A non-empty H3 chain run_name is required.")
-    path = _run_dir({"run_name": normalized})
+    path = _run_dir(exec_context, {"run_name": normalized})
     os.makedirs(path, exist_ok=True)
     opened, error = _launch_directory(path)
     return {
@@ -1863,16 +1866,20 @@ def _open_run_output_directory(run_name: Any) -> dict[str, Any]:
     }
 
 
-def _relative_output_path(path: str) -> str:
-    return relay_cache.artifact_uri(path)
+def _relative_output_path(exec_context: execution_context.ExecutionContext, path: str) -> str:
+    return relay_cache.artifact_uri(exec_context, path)
 
 
-def _absolute_output_path(path: str) -> str:
-    return relay_cache.resolve_artifact(path)
+def _absolute_output_path(
+    exec_context: execution_context.ExecutionContext, path: str
+) -> str:
+    return relay_cache.resolve_artifact(exec_context, path)
 
 
-def _video_output_item(path: str) -> dict[str, str]:
-    return relay_cache.video_output_item(path)
+def _video_output_item(
+    exec_context: execution_context.ExecutionContext, path: str
+) -> dict[str, str]:
+    return relay_cache.video_output_item(exec_context, path)
 
 
 def _final_review_preview_key(document: dict[str, Any]) -> tuple[str, str]:
@@ -1883,6 +1890,7 @@ def _final_review_preview_key(document: dict[str, Any]) -> tuple[str, str]:
 
 
 def _publish_final_review_preview(
+    exec_context: execution_context.ExecutionContext,
     manifest: dict[str, Any], final_path: str, status: str
 ) -> None:
     """Return the completed final assembly to the gate that approved it."""
@@ -1897,7 +1905,7 @@ def _publish_final_review_preview(
         "node_id": pending["node_id"],
         "action": "final",
         "status": status,
-        "final_video": _video_output_item(final_path),
+        "final_video": _video_output_item(exec_context, final_path),
     }
     try:
         PromptServer.instance.send_sync(
@@ -1911,8 +1919,11 @@ def _publish_final_review_preview(
             exc)
 
 
-def _artifact_paths(plan: dict[str, Any], index: int) -> dict[str, str]:
-    run_dir = _run_dir(plan)
+def _artifact_paths(
+    exec_context: execution_context.ExecutionContext,
+    plan: dict[str, Any], index: int
+) -> dict[str, str]:
+    run_dir = _run_dir(exec_context, plan)
     return {
         "run_dir": run_dir,
         "segment": os.path.join(run_dir, "segments", "clip_%04d.mp4" % index),
@@ -1926,8 +1937,10 @@ def _artifact_paths(plan: dict[str, Any], index: int) -> dict[str, str]:
     }
 
 
-def _run_archive_paths(plan: dict[str, Any]) -> dict[str, str]:
-    run_dir = _run_dir(plan)
+def _run_archive_paths(
+    exec_context: execution_context.ExecutionContext, plan: dict[str, Any]
+) -> dict[str, str]:
+    run_dir = _run_dir(exec_context, plan)
     return {
         "plan": os.path.join(run_dir, "plan.json"),
         "workflow": os.path.join(run_dir, "workflow.json"),
@@ -1971,7 +1984,8 @@ def _atomic_text(path: str, value: str) -> None:
         _safe_unlink(temporary)
 
 
-def _preserve_previous_revision(plan: dict[str, Any], index: int,
+def _preserve_previous_revision(exec_context: execution_context.ExecutionContext,
+                                plan: dict[str, Any], index: int,
                                 previous_metadata: Any) -> str | None:
     """Keep the superseded scene metadata beside its immutable artifacts."""
     if not isinstance(previous_metadata, dict):
@@ -1979,15 +1993,15 @@ def _preserve_previous_revision(plan: dict[str, Any], index: int,
     previous = previous_metadata.get("segment")
     if not isinstance(previous, dict):
         return None
-    canonical = _artifact_paths(plan, index)
+    canonical = _artifact_paths(exec_context, plan, index)
     existing = previous.get("revision_metadata")
     if isinstance(existing, str):
         try:
-            path = _absolute_output_path(existing)
+            path = _absolute_output_path(exec_context, existing)
         except (ValueError, OSError):
             path = ""
         if (path and os.path.isfile(path)):
-            return _relative_output_path(path)
+            return _relative_output_path(exec_context, path)
 
     revision = str(previous.get("revision") or "")
     if re.fullmatch(r"[0-9a-f]{32}", revision) is None:
@@ -1999,10 +2013,10 @@ def _preserve_previous_revision(plan: dict[str, Any], index: int,
     snapshot = dict(previous_metadata)
     snapshot_segment = dict(previous)
     snapshot_segment["revision"] = revision
-    snapshot_segment["revision_metadata"] = _relative_output_path(snapshot_path)
+    snapshot_segment["revision_metadata"] = _relative_output_path(exec_context, snapshot_path)
     snapshot["segment"] = snapshot_segment
     _atomic_json(snapshot_path, snapshot)
-    return _relative_output_path(snapshot_path)
+    return _relative_output_path(exec_context, snapshot_path)
 
 
 def _atomic_json(path: str, value: Any) -> None:
@@ -2113,7 +2127,8 @@ def _patched_workflow(workflow: Any, plan: dict[str, Any],
     return document
 
 
-def _write_run_archives(plan: dict[str, Any], api_prompt: Any = None,
+def _write_run_archives(exec_context: execution_context.ExecutionContext,
+                        plan: dict[str, Any], api_prompt: Any = None,
                         extra_pnginfo: Any = None) -> dict[str, str]:
     """Persist recovery documents and return output-relative paths.
 
@@ -2123,7 +2138,7 @@ def _write_run_archives(plan: dict[str, Any], api_prompt: Any = None,
     Existing workflow archives are retained if a non-Comfy caller later saves
     another segment without hidden metadata.
     """
-    paths = _run_archive_paths(plan)
+    paths = _run_archive_paths(exec_context, plan)
     archived_plan = dict(plan)
     archived_plan["format"] = "h3_chain_plan_archive_v1"
     archived_plan["editor_plan"] = _effective_editor_plan(plan)
@@ -2140,16 +2155,20 @@ def _write_run_archives(plan: dict[str, Any], api_prompt: Any = None,
     if patched_workflow is not None:
         _atomic_json(paths["workflow"], patched_workflow)
 
-    return _available_run_archives(plan)
+    return _available_run_archives(exec_context, plan)
 
 
-def _available_run_archives(plan: dict[str, Any]) -> dict[str, str]:
-    paths = _run_archive_paths(plan)
-    return {key: _relative_output_path(path) for key, path in paths.items()
+def _available_run_archives(
+    exec_context: execution_context.ExecutionContext, plan: dict[str, Any]
+) -> dict[str, str]:
+    paths = _run_archive_paths(exec_context, plan)
+    return {key: _relative_output_path(exec_context, path) for key, path in paths.items()
             if os.path.isfile(path)}
 
 
-def _archive_media_metadata(archives: Any) -> dict[str, str]:
+def _archive_media_metadata(
+    exec_context: execution_context.ExecutionContext, archives: Any
+) -> dict[str, str]:
     """Load ComfyUI-compatible video tags from persisted run archives."""
     if not isinstance(archives, dict):
         return {}
@@ -2161,7 +2180,7 @@ def _archive_media_metadata(archives: Any) -> dict[str, str]:
         if not isinstance(value, str):
             continue
         try:
-            document = _read_json(_absolute_output_path(value))
+            document = _read_json(_absolute_output_path(exec_context, value))
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             _LOG.warning("H3 Chain could not embed %s metadata: %s",
                          archive_key, exc)
@@ -2208,7 +2227,10 @@ def _public_segment(value: dict[str, Any]) -> dict[str, Any]:
         "predecessor_checkpoint_sha256") if key in value}
 
 
-def _verify_segment_artifacts(segment: dict[str, Any], index: int) -> None:
+def _verify_segment_artifacts(
+    exec_context: execution_context.ExecutionContext,
+    segment: dict[str, Any], index: int
+) -> None:
     if int(segment.get("index", -1)) != int(index):
         raise ValueError(
             "H3 chain metadata slot %d points to segment index %r." %
@@ -2221,7 +2243,7 @@ def _verify_segment_artifacts(segment: dict[str, Any], index: int) -> None:
             raise ValueError(
                 "H3 chain clip %d metadata has no verified %s artifact." %
                 (index, key))
-        artifact = _absolute_output_path(value)
+        artifact = _absolute_output_path(exec_context, value)
         if not os.path.isfile(artifact):
             raise FileNotFoundError(
                 "H3 chain clip %d %s is missing: %s" %
@@ -2239,7 +2261,7 @@ def _verify_segment_artifacts(segment: dict[str, Any], index: int) -> None:
             raise ValueError(
                 "H3 chain clip %d metadata has no verified blend segment." %
                 index)
-        artifact = _absolute_output_path(value)
+        artifact = _absolute_output_path(exec_context, value)
         if not os.path.isfile(artifact):
             raise FileNotFoundError(
                 "H3 chain clip %d blend segment is missing: %s" %
@@ -2255,7 +2277,7 @@ def _verify_segment_artifacts(segment: dict[str, Any], index: int) -> None:
             raise ValueError(
                 "H3 chain clip %d metadata has no verified generated-audio "
                 "sidecar." % index)
-        audio_path = _absolute_output_path(generated_audio)
+        audio_path = _absolute_output_path(exec_context, generated_audio)
         if not os.path.isfile(audio_path):
             raise FileNotFoundError(
                 "H3 chain clip %d generated-audio sidecar is missing: %s" %
@@ -2266,7 +2288,7 @@ def _verify_segment_artifacts(segment: dict[str, Any], index: int) -> None:
                 "integrity check." % index)
     prompt_file = segment.get("prompt_file")
     if isinstance(prompt_file, str):
-        prompt_path = _absolute_output_path(prompt_file)
+        prompt_path = _absolute_output_path(exec_context, prompt_file)
         if not os.path.isfile(prompt_path):
             raise FileNotFoundError(
                 "H3 chain clip %d prompt sidecar is missing: %s" %
@@ -2290,14 +2312,15 @@ def _verify_segment_artifacts(segment: dict[str, Any], index: int) -> None:
                 "check." % index)
 
 
-def _load_resume_state(plan: dict[str, Any], start_clip: int) -> dict[str, Any]:
+def _load_resume_state(exec_context: execution_context.ExecutionContext,
+                       plan: dict[str, Any], start_clip: int) -> dict[str, Any]:
     if _st_load is None:
         raise RuntimeError("safetensors is required to resume H3 chains.")
     previous_index = start_clip - 1
     segments = []
     previous_meta = None
     for index in range(1, previous_index + 1):
-        paths = _artifact_paths(plan, index)
+        paths = _artifact_paths(exec_context, plan, index)
         if not os.path.isfile(paths["metadata"]):
             raise FileNotFoundError(
                 "Cannot resume clip %d: metadata for predecessor clip %d is "
@@ -2315,7 +2338,7 @@ def _load_resume_state(plan: dict[str, Any], start_clip: int) -> dict[str, Any]:
             raise ValueError(
                 "Checkpoint segment record for clip %d has a mismatched history."
                 % index)
-        _verify_segment_artifacts(segment, index)
+        _verify_segment_artifacts(exec_context, segment, index)
         restored = _public_segment(segment)
         for key, value in _prompt_fields(plan, index).items():
             restored.setdefault(key, value)
@@ -2324,7 +2347,7 @@ def _load_resume_state(plan: dict[str, Any], start_clip: int) -> dict[str, Any]:
 
     if previous_meta is None:
         raise RuntimeError("Internal resume error: predecessor metadata unavailable.")
-    checkpoint = _absolute_output_path(previous_meta["segment"]["checkpoint"])
+    checkpoint = _absolute_output_path(exec_context, previous_meta["segment"]["checkpoint"])
     tensors = _st_load(checkpoint)
     required = {"context_frames", "video", "audio"}
     missing = sorted(required - set(tensors))
@@ -2348,7 +2371,8 @@ def _load_resume_state(plan: dict[str, Any], start_clip: int) -> dict[str, Any]:
     }
 
 
-def _initial_state(plan: dict[str, Any], start_clip: int,
+def _initial_state(exec_context: execution_context.ExecutionContext,
+                   plan: dict[str, Any], start_clip: int,
                    end_clip: int | None = None,
                    external_context: dict[str, Any] | None = None) -> dict[str, Any]:
     total = len(plan["shots"])
@@ -2361,7 +2385,7 @@ def _initial_state(plan: dict[str, Any], start_clip: int,
             "end_clip must be between start_clip %d and %d." %
             (start_clip, total))
     if start_clip > 1:
-        state = _load_resume_state(plan, start_clip)
+        state = _load_resume_state(exec_context, plan, start_clip)
     else:
         state = {
             "plan": plan,
@@ -3490,8 +3514,11 @@ class MiniMaxH3TaggedReferenceToVideo:
         }
 
 
-def _external_prelude_paths(plan: dict[str, Any], fingerprint: str) -> dict[str, str]:
-    directory = os.path.join(_run_dir(plan), "source")
+def _external_prelude_paths(
+    exec_context: execution_context.ExecutionContext,
+    plan: dict[str, Any], fingerprint: str
+) -> dict[str, str]:
+    directory = os.path.join(_run_dir(exec_context, plan), "source")
     stem = "existing_video_%s" % str(fingerprint)[:20]
     return {
         "video": os.path.join(directory, stem + ".mp4"),
@@ -3560,6 +3587,7 @@ class MiniMaxH3ChainExternalVideo:
                                "Its tail can seed scene 1 audio; when prepend "
                                "is enabled it is preserved before the extension."}),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (EXTERNAL_CONTEXT_TYPE, "STRING")
@@ -3577,7 +3605,8 @@ class MiniMaxH3ChainExternalVideo:
                    "optional original-video prepend during assembly.")
 
     def prepare(self, plan, source_frames=None, source_fps=24.0,
-                prepend_original=True, source_audio=None, source_video=None):
+                prepend_original=True, source_audio=None, source_video=None,
+                exec_context: execution_context.ExecutionContext=None):
         source_frames, source_audio, source_fps, input_route = (
             _resolve_video_inputs(
                 source_video, source_frames, source_audio, source_fps,
@@ -3666,7 +3695,7 @@ class MiniMaxH3ChainExternalVideo:
                 "crop": cfg["crop"],
                 "crf": int(plan["segment_crf"]),
             })
-            paths = _external_prelude_paths(plan, content_fingerprint)
+            paths = _external_prelude_paths(exec_context, plan, content_fingerprint)
             os.makedirs(os.path.dirname(paths["video"]), exist_ok=True)
             cached = None
             if os.path.isfile(paths["metadata"]):
@@ -3688,15 +3717,15 @@ class MiniMaxH3ChainExternalVideo:
                         "comment": "Normalized 24 fps prelude for %s" %
                                    plan["run_name"],
                     })
-            if normalized_audio is not None:
-                audio_reusable = bool(
-                    isinstance(cached, dict) and
-                    cached.get("source_fingerprint") == content_fingerprint and
-                    os.path.isfile(paths["audio"]) and
-                    str(cached.get("audio_sha256") or "") ==
-                    _file_sha256(paths["audio"]))
-                if not audio_reusable:
-                    _save_external_audio(normalized_audio, paths["audio"])
+            # if normalized_audio is not None:
+            #     audio_reusable = bool(
+            #         isinstance(cached, dict) and
+            #         cached.get("source_fingerprint") == content_fingerprint and
+            #         os.path.isfile(paths["audio"]) and
+            #         str(cached.get("audio_sha256") or "") ==
+            #         _file_sha256(paths["audio"]))
+            #     if not audio_reusable:
+            #         _save_external_audio(normalized_audio, paths["audio"])
             prelude = {
                 "format": "h3_existing_video_prelude_v1",
                 "prepend": True,
@@ -3706,18 +3735,18 @@ class MiniMaxH3ChainExternalVideo:
                 "width": int(cfg["width"]),
                 "height": int(cfg["height"]),
                 "duration_seconds": normalized_count / float(FPS),
-                "video": _relative_output_path(paths["video"]),
+                "video": _relative_output_path(exec_context, paths["video"]),
                 "video_sha256": _file_sha256(paths["video"]),
                 "source_fps": float(source_fps),
             }
             if normalized_audio is not None:
                 prelude.update({
-                    "audio": _relative_output_path(paths["audio"]),
+                    "audio": _relative_output_path(exec_context, paths["audio"]),
                     "audio_sha256": _file_sha256(paths["audio"]),
                     "audio_sample_rate": int(normalized_audio["sample_rate"]),
                 })
             _atomic_json(paths["metadata"], prelude)
-            prelude["metadata"] = _relative_output_path(paths["metadata"])
+            prelude["metadata"] = _relative_output_path(exec_context, paths["metadata"])
             external_context["prelude"] = prelude
 
         status = (
@@ -4097,6 +4126,7 @@ class MiniMaxH3ChainRunManager:
                 "tooltip": "Connect a loader output to register its source "
                            "file for this run. The manager reads the graph "
                            "link without decoding or retaining the media."})
+        inputs["hidden"] = {"exec_context": "EXECUTION_CONTEXT"}
         return inputs
 
     RETURN_TYPES = (PLAN_TYPE,)
@@ -4112,13 +4142,17 @@ class MiniMaxH3ChainRunManager:
                    "content-addressed image, audio, and video fallbacks.")
 
     def passthrough(self, plan, archive_images, archive_audio, archive_video,
-                    asset_bindings_json, **_assets):
+                    asset_bindings_json,
+                    exec_context: execution_context.ExecutionContext=None,
+                    **_assets):
         try:
             bindings = json.loads(str(asset_bindings_json or "[]"))
             if not isinstance(bindings, list):
                 raise ValueError("asset_bindings_json must contain a list")
             if bindings:
-                result = RunAssetStore(_output_root(), _input_root()).save(
+                result = RunAssetStore(
+                    _output_root(exec_context), _input_root(exec_context)
+                ).save(
                     plan["run_name"], bindings, {
                         "images": bool(archive_images),
                         "audio": bool(archive_audio),
@@ -4286,6 +4320,7 @@ class MiniMaxH3ChainLoopStart:
             },
             "hidden": {
                 "initial_state": (STATE_TYPE,),
+                "exec_context": "EXECUTION_CONTEXT",
             },
         }
 
@@ -4308,14 +4343,15 @@ class MiniMaxH3ChainLoopStart:
         return float("NaN")
 
     def start(self, plan, start_clip, source_audio=None, scene_range="",
-              external_context=None, initial_state=None):
+              external_context=None, initial_state=None,
+              exec_context: execution_context.ExecutionContext=None):
         if initial_state is None:
             prepared_plan = _plan_with_external_context(plan, external_context)
             prepared_plan = _plan_with_source_audio(prepared_plan, source_audio)
             range_start, range_end = _parse_scene_range(
                 scene_range, len(prepared_plan["shots"]), start_clip)
             state = _initial_state(
-                prepared_plan, range_start, range_end,
+                exec_context, prepared_plan, range_start, range_end,
                 external_context=external_context if range_start == 1 else None)
         else:
             state = dict(initial_state)
@@ -4361,6 +4397,7 @@ class MiniMaxH3ChainCurrent:
                                "The full source track used by Assemble is never "
                                "modified."}),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (STATE_TYPE, "INT", "INT", "STRING", "STRING", "INT",
@@ -4399,7 +4436,8 @@ class MiniMaxH3ChainCurrent:
     DESCRIPTION = ("Expose the current shot's prompt, seed, dimensions, valid "
                    "length, steps, and source-audio reference window.")
 
-    def current(self, state, source_audio=None, align_audio_reference=False):
+    def current(self, state, source_audio=None, align_audio_reference=False,
+                exec_context: execution_context.ExecutionContext=None):
         plan = state["plan"]
         index = int(state["index"])
         shot = plan["shots"][index - 1]
@@ -4465,7 +4503,7 @@ class MiniMaxH3ChainCurrent:
         # execution reaches Current Shot; subsequent editor changes branch
         # from it while the Plan JSON remains compact.
         try:
-            PromptHistoryStore(_output_root()).mark_executed(
+            PromptHistoryStore(_output_root(exec_context)).mark_executed(
                 plan["run_name"], shot["id"], shot.get("scene_prompt", ""))
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             _LOG.warning("H3 prompt history could not mark scene %s executed: %s",
@@ -4705,6 +4743,7 @@ class MiniMaxH3ChainSegmentSave:
             "hidden": {
                 "prompt": "PROMPT",
                 "extra_pnginfo": "EXTRA_PNGINFO",
+                "exec_context": "EXECUTION_CONTEXT",
             },
         }
 
@@ -4726,7 +4765,8 @@ class MiniMaxH3ChainSegmentSave:
         return float("NaN")
 
     def save(self, state, images, sampled_latent, audio=None,
-             images_with_overlap=None, prompt=None, extra_pnginfo=None):
+             images_with_overlap=None, prompt=None, extra_pnginfo=None,
+             exec_context: execution_context.ExecutionContext=None):
         if _st_save is None:
             raise RuntimeError("safetensors is required for H3 chain checkpoints.")
         plan = state["plan"]
@@ -4783,11 +4823,11 @@ class MiniMaxH3ChainSegmentSave:
                 expected_frames=expected_frames)
             tensors["delivered_audio"] = _tensor_cpu_clone(waveform)
 
-        paths = _artifact_paths(plan, index)
+        paths = _artifact_paths(exec_context, plan, index)
         os.makedirs(os.path.dirname(paths["segment"]), exist_ok=True)
         os.makedirs(os.path.dirname(paths["blend_segment"]), exist_ok=True)
         os.makedirs(os.path.dirname(paths["checkpoint"]), exist_ok=True)
-        archives = _write_run_archives(plan, prompt, extra_pnginfo)
+        archives = _write_run_archives(exec_context, plan, prompt, extra_pnginfo)
         previous_metadata = None
         if os.path.isfile(paths["metadata"]):
             try:
@@ -4796,7 +4836,7 @@ class MiniMaxH3ChainSegmentSave:
                 _LOG.warning("H3 Chain is replacing unreadable clip %d metadata: %s",
                              index, exc)
         previous_revision = _preserve_previous_revision(
-            plan, index, previous_metadata)
+            exec_context, plan, index, previous_metadata)
 
         transaction = uuid.uuid4().hex
         published_segment = _versioned_path(paths["segment"], transaction)
@@ -4811,7 +4851,7 @@ class MiniMaxH3ChainSegmentSave:
         checkpoint_tmp = "%s.%s.tmp" % (published_checkpoint, uuid.uuid4().hex)
         committed = False
         try:
-            video_metadata = _archive_media_metadata(archives)
+            video_metadata = _archive_media_metadata(exec_context, archives)
             video_metadata.update({
                 "title": "H3 scene %d - %s" % (index, shot["id"]),
                 "comment": shot["prompt"],
@@ -4855,11 +4895,11 @@ class MiniMaxH3ChainSegmentSave:
                 "index": index,
                 "id": shot["id"],
                 "revision": transaction,
-                "segment": _relative_output_path(published_segment),
-                "checkpoint": _relative_output_path(published_checkpoint),
-                "metadata": _relative_output_path(paths["metadata"]),
-                "revision_metadata": _relative_output_path(published_metadata),
-                "prompt_file": _relative_output_path(published_prompt),
+                "segment": _relative_output_path(exec_context, published_segment),
+                "checkpoint": _relative_output_path(exec_context, published_checkpoint),
+                "metadata": _relative_output_path(exec_context, paths["metadata"]),
+                "revision_metadata": _relative_output_path(exec_context, published_metadata),
+                "prompt_file": _relative_output_path(exec_context, published_prompt),
                 "raw_frames": shot["raw_frames"],
                 "delivered_frames": shot["delivered_frames"],
                 "history_hash": _history_hash(plan, index),
@@ -4874,13 +4914,13 @@ class MiniMaxH3ChainSegmentSave:
             }
             if published_blend is not None:
                 segment.update({
-                    "blend_segment": _relative_output_path(published_blend),
+                    "blend_segment": _relative_output_path(exec_context, published_blend),
                     "blend_segment_sha256": _file_sha256(published_blend),
                     "blend_frames": blend_frames,
                 })
             if published_audio is not None:
                 segment.update({
-                    "generated_audio": _relative_output_path(published_audio),
+                    "generated_audio": _relative_output_path(exec_context, published_audio),
                     "generated_audio_sha256": _file_sha256(published_audio),
                 })
             predecessors = state.get("segments")
@@ -4922,9 +4962,9 @@ class MiniMaxH3ChainSegmentSave:
                 _safe_unlink(published_prompt)
                 _safe_unlink(published_metadata)
 
-        if relay_cache.artifact_uri(published_checkpoint).startswith(
+        if relay_cache.artifact_uri(exec_context, published_checkpoint).startswith(
                 relay_cache.CACHE_SCHEME):
-            relay_cache.maybe_prune_run(keep_per_shot=2)
+            relay_cache.maybe_prune_run(exec_context, keep_per_shot=2)
 
         retained = "; previous revision retained" if previous_revision else ""
         audio_status = (" + generated WAV %s" % published_audio
@@ -4939,10 +4979,11 @@ class MiniMaxH3ChainSegmentSave:
         return {"ui": {"text": [status]}, "result": (segment, status)}
 
 
-def _review_video(plan: dict[str, Any], segment: dict[str, Any],
+def _review_video(exec_context: execution_context.ExecutionContext,
+                  plan: dict[str, Any], segment: dict[str, Any],
                   audio: dict[str, Any] | None) -> tuple[dict[str, str], bool, str]:
-    source = _absolute_output_path(segment["segment"])
-    relative_source = _relative_output_path(source)
+    source = _absolute_output_path(exec_context, segment["segment"])
+    relative_source = _relative_output_path(exec_context, source)
     if audio is None:
         return ({
             "filename": os.path.basename(relative_source),
@@ -4957,7 +4998,7 @@ def _review_video(plan: dict[str, Any], segment: dict[str, Any],
     audio_hash = _audio_fingerprint(audio_value)
     video_hash = str(segment.get("segment_sha256") or _file_sha256(source))
     index = int(segment["index"])
-    review_dir = os.path.join(_run_dir(plan), "reviews")
+    review_dir = os.path.join(_run_dir(exec_context, plan), "reviews")
     os.makedirs(review_dir, exist_ok=True)
     name = "clip_%04d.%s.%s.review.mp4" % (
         index, video_hash[:12], audio_hash[:12])
@@ -4995,7 +5036,7 @@ def _review_video(plan: dict[str, Any], segment: dict[str, Any],
                     filename.endswith(".review.mp4")):
                 _safe_unlink(os.path.join(review_dir, filename))
 
-    return (_video_output_item(review_path), True, "")
+    return (_video_output_item(exec_context, review_path), True, "")
 
 
 def _review_display_id(unique_id: Any, dynprompt: Any) -> str:
@@ -5111,6 +5152,7 @@ class MiniMaxH3ChainReview:
             "hidden": {
                 "dynprompt": "DYNPROMPT",
                 "unique_id": "UNIQUE_ID",
+                "exec_context": "EXECUTION_CONTEXT",
             },
         }
 
@@ -5137,7 +5179,8 @@ class MiniMaxH3ChainReview:
                      auto_continue_timeout_minutes, unload_models_while_waiting,
                      assemble_partial_on_stop, partial_audio_source, audio=None,
                      source_audio=None,
-                     dynprompt=None, unique_id=None):
+                     dynprompt=None, unique_id=None,
+                     exec_context: execution_context.ExecutionContext=None):
         plan = state["plan"]
         index = int(state["index"])
         if int(segment.get("index", -1)) != index:
@@ -5156,7 +5199,7 @@ class MiniMaxH3ChainReview:
         # a convenience, not part of checkpoint validity, so it must never hold
         # the gate controls hostage.
         video, _has_audio, no_audio_warning = _review_video(
-            plan, segment, None)
+            exec_context, plan, segment, None)
         shot = plan["shots"][index - 1]
         timeout_seconds = _review_timeout_seconds(
             auto_continue_timeout_minutes)
@@ -5194,6 +5237,7 @@ class MiniMaxH3ChainReview:
         _PENDING_REVIEWS[token] = {
             "future": future,
             "loop": loop,
+            "user_hash": exec_context.user_hash,
             "public": payload,
             "plan": plan,
             "current_seed": int(shot["seed"]),
@@ -5211,7 +5255,8 @@ class MiniMaxH3ChainReview:
             # can fail into a silent review instead of an unresolvable workflow
             # hang.
             try:
-                video, has_audio, warning = _review_video(plan, segment, audio)
+                video, has_audio, warning = _review_video(
+                    exec_context, plan, segment, audio)
             except Exception as exc:
                 _LOG.exception("H3 Chain synchronized review preview failed")
                 has_audio = False
@@ -5291,8 +5336,9 @@ class MiniMaxH3ChainReview:
             if assemble_partial_on_stop:
                 try:
                     partial_path, partial_warning = _assemble_review_partial(
-                        state, segment, partial_audio_source, source_audio)
-                    partial_item = _video_output_item(partial_path)
+                        exec_context, state, segment, partial_audio_source,
+                        source_audio)
+                    partial_item = _video_output_item(exec_context, partial_path)
                     status += "; partial video: %s" % partial_path
                     if partial_warning:
                         status += "; %s" % partial_warning
@@ -5330,10 +5376,11 @@ class MiniMaxH3ChainReview:
                 "result": (revised_segment, status)}
 
 
-def _manifest_from_segments(plan: dict[str, Any], values: list[dict[str, Any]],
+def _manifest_from_segments(exec_context: execution_context.ExecutionContext,
+                            plan: dict[str, Any], values: list[dict[str, Any]],
                             complete: bool) -> dict[str, Any]:
     segments = []
-    archives = _available_run_archives(plan)
+    archives = _available_run_archives(exec_context, plan)
     for item in values:
         segment = _public_segment(item)
         index = int(segment.get("index", -1))
@@ -5380,11 +5427,16 @@ def _manifest_from_segments(plan: dict[str, Any], values: list[dict[str, Any]],
     return manifest
 
 
-def _manifest_from_state(state: dict[str, Any]) -> dict[str, Any]:
-    return _manifest_from_segments(state["plan"], state["segments"], True)
+def _manifest_from_state(
+    exec_context: execution_context.ExecutionContext, state: dict[str, Any]
+) -> dict[str, Any]:
+    return _manifest_from_segments(
+        exec_context, state["plan"], state["segments"], True
+    )
 
 
-def _partial_manifest(state: dict[str, Any],
+def _partial_manifest(exec_context: execution_context.ExecutionContext,
+                      state: dict[str, Any],
                       segment: dict[str, Any]) -> dict[str, Any]:
     plan = state["plan"]
     index = int(state["index"])
@@ -5393,11 +5445,13 @@ def _partial_manifest(state: dict[str, Any],
         raise ValueError(
             "H3 partial manifest expected clip %d after %d predecessors." %
             (index, len(values) - 1))
-    return _manifest_from_segments(plan, values, False)
+    return _manifest_from_segments(exec_context, plan, values, False)
 
 
-def _manifest_path(plan: dict[str, Any]) -> str:
-    return os.path.join(_run_dir(plan), "manifest.json")
+def _manifest_path(
+    exec_context: execution_context.ExecutionContext, plan: dict[str, Any]
+) -> str:
+    return os.path.join(_run_dir(exec_context, plan), "manifest.json")
 
 
 class MiniMaxH3ChainLoopEnd:
@@ -5430,6 +5484,7 @@ class MiniMaxH3ChainLoopEnd:
             "hidden": {
                 "dynprompt": "DYNPROMPT",
                 "unique_id": "UNIQUE_ID",
+                "exec_context": "EXECUTION_CONTEXT",
             },
         }
 
@@ -5552,7 +5607,8 @@ class MiniMaxH3ChainLoopEnd:
         }
 
     def end(self, flow, state, images, sampled_latent, segment,
-            dynprompt=None, unique_id=None):
+            dynprompt=None, unique_id=None,
+            exec_context: execution_context.ExecutionContext=None):
         plan = state["plan"]
         index = int(state["index"])
         if int(segment.get("index", -1)) != index:
@@ -5590,16 +5646,16 @@ class MiniMaxH3ChainLoopEnd:
 
         complete = end_clip == len(plan["shots"])
         manifest = _manifest_from_segments(
-            plan, next_state["segments"], complete=complete)
+            exec_context, plan, next_state["segments"], complete=complete)
         # A normal chain has already created its run directory in Segment Save.
         # Keeping this conditional also permits lightweight/custom segment sinks
         # that deliberately do not use the disk-backed saver.
-        if os.path.isdir(_run_dir(plan)):
+        if os.path.isdir(_run_dir(exec_context, plan)):
             if complete:
-                manifest_path = _manifest_path(plan)
+                manifest_path = _manifest_path(exec_context, plan)
             else:
                 manifest_path = os.path.join(
-                    _run_dir(plan), "partial",
+                    _run_dir(exec_context, plan), "partial",
                     "through_clip_%04d.manifest.json" % end_clip)
             _atomic_json(manifest_path, manifest)
         manifest_json = json.dumps(manifest, ensure_ascii=False, indent=2,
@@ -5630,6 +5686,7 @@ class MiniMaxH3ChainManifestLoad:
                                "correct resume contract and its persisted "
                                "prelude remains available to Assemble."}),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (MANIFEST_TYPE, "STRING", "STRING")
@@ -5649,21 +5706,24 @@ class MiniMaxH3ChainManifestLoad:
     def IS_CHANGED(cls, *args, **kwargs):
         return float("NaN")
 
-    def load(self, plan, source_audio=None, external_context=None):
+    def load(self, plan, source_audio=None, external_context=None,
+             exec_context: execution_context.ExecutionContext=None):
         prepared_plan = _plan_with_external_context(plan, external_context)
         prepared_plan = _plan_with_source_audio(prepared_plan, source_audio)
         completed = _load_resume_state(
-            prepared_plan, len(prepared_plan["shots"]) + 1)
-        manifest = _manifest_from_state(completed)
-        _atomic_json(_manifest_path(prepared_plan), manifest)
+            exec_context, prepared_plan, len(prepared_plan["shots"]) + 1)
+        manifest = _manifest_from_state(exec_context, completed)
+        _atomic_json(_manifest_path(exec_context, prepared_plan), manifest)
         manifest_json = json.dumps(
             manifest, ensure_ascii=False, indent=2, sort_keys=True)
         status = "loaded and verified %d saved clips from %s" % (
-            len(manifest["segments"]), _run_dir(prepared_plan))
+            len(manifest["segments"]), _run_dir(exec_context, prepared_plan))
         return (manifest, manifest_json, status)
 
 
-def _generated_audio(manifest: dict[str, Any]) -> dict[str, Any]:
+def _generated_audio(
+    exec_context: execution_context.ExecutionContext, manifest: dict[str, Any]
+) -> dict[str, Any]:
     if _st_load is None or torch is None:
         raise RuntimeError("Generated-audio assembly requires safetensors and torch.")
     waveforms = []
@@ -5674,7 +5734,7 @@ def _generated_audio(manifest: dict[str, Any]) -> dict[str, Any]:
     cumulative_frames = 0
     cumulative_samples = 0
     for segment in manifest["segments"]:
-        checkpoint = _absolute_output_path(segment["checkpoint"])
+        checkpoint = _absolute_output_path(exec_context, segment["checkpoint"])
         tensors = _st_load(checkpoint)
         if "delivered_audio" not in tensors:
             raise ValueError(
@@ -5712,7 +5772,9 @@ def _generated_audio(manifest: dict[str, Any]) -> dict[str, Any]:
             "sample_rate": int(sample_rate)}
 
 
-def _validate_prelude(manifest: dict[str, Any]) -> dict[str, Any] | None:
+def _validate_prelude(
+    exec_context: execution_context.ExecutionContext, manifest: dict[str, Any]
+) -> dict[str, Any] | None:
     value = manifest.get("prelude")
     if value is None:
         return None
@@ -5732,7 +5794,7 @@ def _validate_prelude(manifest: dict[str, Any]) -> dict[str, Any] | None:
     expected_video_hash = str(value.get("video_sha256") or "")
     if not isinstance(video_value, str) or not expected_video_hash:
         raise ValueError("H3 chain prelude has no verified video artifact.")
-    video_path = _absolute_output_path(video_value)
+    video_path = _absolute_output_path(exec_context, video_value)
     if not os.path.isfile(video_path):
         raise FileNotFoundError("H3 chain prelude video is missing: %s" % video_path)
     if _file_sha256(video_path) != expected_video_hash:
@@ -5742,7 +5804,7 @@ def _validate_prelude(manifest: dict[str, Any]) -> dict[str, Any] | None:
         expected_audio_hash = str(value.get("audio_sha256") or "")
         if not isinstance(audio_value, str) or not expected_audio_hash:
             raise ValueError("H3 chain prelude has an unverified audio artifact.")
-        audio_path = _absolute_output_path(audio_value)
+        audio_path = _absolute_output_path(exec_context, audio_value)
         if not os.path.isfile(audio_path):
             raise FileNotFoundError(
                 "H3 chain prelude audio is missing: %s" % audio_path)
@@ -5752,13 +5814,15 @@ def _validate_prelude(manifest: dict[str, Any]) -> dict[str, Any] | None:
     return value
 
 
-def _prelude_audio(record: dict[str, Any]) -> dict[str, Any] | None:
+def _prelude_audio(
+    exec_context: execution_context.ExecutionContext, record: dict[str, Any]
+) -> dict[str, Any] | None:
     value = record.get("audio")
     if value is None:
         return None
     if _st_load is None:
         raise RuntimeError("safetensors is required to load H3 prelude audio.")
-    tensors = _st_load(_absolute_output_path(value))
+    tensors = _st_load(_absolute_output_path(exec_context, value))
     waveform = tensors.get("waveform")
     if waveform is None:
         raise ValueError("H3 chain prelude audio contains no waveform tensor.")
@@ -5770,6 +5834,7 @@ def _prelude_audio(record: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _audio_with_prelude(
+    exec_context: execution_context.ExecutionContext,
     audio: dict[str, Any],
     extension_frames: int,
     prelude: dict[str, Any],
@@ -5788,7 +5853,7 @@ def _audio_with_prelude(
         {"waveform": waveform, "sample_rate": sample_rate},
         sample_rate, extension_samples, channels,
         "H3 extension assembly audio")
-    saved = _prelude_audio(prelude)
+    saved = _prelude_audio(exec_context, prelude)
     if saved is None:
         prefix = torch.zeros(
             (1, channels, prelude_samples), dtype=torch.float32)
@@ -5803,7 +5868,9 @@ def _audio_with_prelude(
     }
 
 
-def _validate_manifest(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+def _validate_manifest(
+    exec_context: execution_context.ExecutionContext, manifest: dict[str, Any]
+) -> list[dict[str, Any]]:
     segments = manifest.get("segments") or []
     clip_count = int(manifest.get("clip_count", 0))
     if clip_count < 1 or len(segments) != clip_count:
@@ -5812,7 +5879,7 @@ def _validate_manifest(manifest: dict[str, Any]) -> list[dict[str, Any]]:
             (len(segments), clip_count))
     total_frames = 0
     for index, segment in enumerate(segments, start=1):
-        _verify_segment_artifacts(segment, index)
+        _verify_segment_artifacts(exec_context, segment, index)
         total_frames += int(segment.get("delivered_frames", 0))
     expected_frames = int(manifest.get("total_delivered_frames", -1))
     if total_frames != expected_frames:
@@ -5944,6 +6011,7 @@ def _fit_pyav_audio_samples(waveform: Any, required_samples: int) -> Any:
 
 
 def _blend_video_records(
+    exec_context: execution_context.ExecutionContext,
     manifest: dict[str, Any],
     segments: list[dict[str, Any]],
     prelude: dict[str, Any] | None,
@@ -5957,7 +6025,7 @@ def _blend_video_records(
     has_predecessor = prelude is not None
     if prelude is not None:
         records.append({
-            "path": _absolute_output_path(prelude["video"]),
+            "path": _absolute_output_path(exec_context, prelude["video"]),
             "input_frames": int(prelude["frame_count"]),
             "delivered_frames": int(prelude["frame_count"]),
             "blend_frames": 0,
@@ -5978,9 +6046,9 @@ def _blend_video_records(
                     "images_with_overlap connected to Segment Save." %
                     (int(item.get("index", 0)), expected_blend,
                      recorded_blend))
-            path = _absolute_output_path(value)
+            path = _absolute_output_path(exec_context, value)
         else:
-            path = _absolute_output_path(item["segment"])
+            path = _absolute_output_path(exec_context, item["segment"])
         if not os.path.isfile(path):
             raise FileNotFoundError("H3 chain blend input is missing: %s" % path)
         records.append({
@@ -6253,8 +6321,10 @@ def _write_ffmetadata(path: str, metadata: dict[str, Any]) -> None:
     _atomic_text(path, "\n".join(lines) + "\n")
 
 
-def _manifest_media_metadata(manifest: dict[str, Any]) -> dict[str, str]:
-    metadata = _archive_media_metadata(manifest.get("archives"))
+def _manifest_media_metadata(
+    exec_context: execution_context.ExecutionContext, manifest: dict[str, Any]
+) -> dict[str, str]:
+    metadata = _archive_media_metadata(exec_context, manifest.get("archives"))
     metadata.update({
         "title": "MiniMax H3 chain - %s" % manifest.get("run_name", "h3_chain"),
         "comment": "%d H3 scenes; prompts and recovery workflow embedded" %
@@ -6265,7 +6335,9 @@ def _manifest_media_metadata(manifest: dict[str, Any]) -> dict[str, str]:
     return metadata
 
 
-def _checkpoint_export_segments(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+def _checkpoint_export_segments(
+    exec_context: execution_context.ExecutionContext, manifest: dict[str, Any]
+) -> list[dict[str, Any]]:
     segments = manifest.get("segments") or []
     clip_count = int(manifest.get("clip_count", 0))
     if clip_count < 1 or len(segments) != clip_count:
@@ -6282,7 +6354,7 @@ def _checkpoint_export_segments(manifest: dict[str, Any]) -> list[dict[str, Any]
         if not isinstance(checkpoint_value, str):
             raise ValueError(
                 "H3 PNG export clip %d has no checkpoint path." % expected_index)
-        checkpoint = _absolute_output_path(checkpoint_value)
+        checkpoint = _absolute_output_path(exec_context, checkpoint_value)
         if not os.path.isfile(checkpoint):
             raise FileNotFoundError(
                 "H3 PNG export checkpoint is missing: %s" % checkpoint)
@@ -6306,12 +6378,15 @@ def _checkpoint_export_segments(manifest: dict[str, Any]) -> list[dict[str, Any]
     return segments
 
 
-def _new_export_directory(manifest: dict[str, Any], export_name: str) -> str:
+def _new_export_directory(
+    exec_context: execution_context.ExecutionContext,
+    manifest: dict[str, Any], export_name: str
+) -> str:
     run_name = _safe_name(manifest.get("run_name"), "h3_chain")
     name = _safe_name(export_name, "png_sequence")
     base = os.path.abspath(os.path.join(
-        _output_root(), "h3_chains", run_name, "frames", name))
-    root = _output_root()
+        _output_root(exec_context), "h3_chains", run_name, "frames", name))
+    root = _output_root(exec_context)
     if os.path.commonpath([root, base]) != root:
         raise ValueError("H3 PNG export path escapes the ComfyUI output directory.")
     for suffix in range(0, 10000):
@@ -6384,6 +6459,7 @@ class MiniMaxH3ChainExportPNG:
                                "PNG. Scene prompt metadata is embedded in the "
                                "first frame of every scene."}),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("STRING", "INT", "STRING")
@@ -6406,26 +6482,27 @@ class MiniMaxH3ChainExportPNG:
         return float("NaN")
 
     def export(self, manifest, video_vae, export_name, first_frame_number,
-               png_compression, embed_workflow):
+               png_compression, embed_workflow,
+               exec_context: execution_context.ExecutionContext=None):
         if _st_load is None or torch is None:
             raise RuntimeError(
                 "H3 PNG export requires safetensors and torch.")
-        segments = _checkpoint_export_segments(manifest)
-        output_dir = _new_export_directory(manifest, export_name)
+        segments = _checkpoint_export_segments(exec_context, manifest)
+        output_dir = _new_export_directory(exec_context, manifest, export_name)
         partial_path = os.path.join(output_dir, "export.partial.json")
         final_path = os.path.join(output_dir, "export.json")
         frame_number = int(first_frame_number)
         first_number = frame_number
         written = 0
         clip_records = []
-        archive_metadata = (_archive_media_metadata(manifest.get("archives"))
+        archive_metadata = (_archive_media_metadata(exec_context, manifest.get("archives"))
                             if bool(embed_workflow) else {})
         manifest_metadata = json.dumps(
             manifest, ensure_ascii=False, separators=(",", ":"))
 
         for segment in segments:
             index = int(segment["index"])
-            checkpoint = _absolute_output_path(segment["checkpoint"])
+            checkpoint = _absolute_output_path(exec_context, segment["checkpoint"])
             tensors = _st_load(checkpoint)
             video = tensors.get("video")
             if video is None:
@@ -6573,6 +6650,7 @@ class MiniMaxH3ChainAssemble:
                                "audio_source resolves to source; it is trimmed "
                                "or safely silent-padded to the final duration."}),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("STRING",)
@@ -6591,9 +6669,10 @@ class MiniMaxH3ChainAssemble:
         return float("NaN")
 
     def assemble(self, manifest, audio_source, filename, audio_bitrate,
-                 source_audio=None, overwrite_existing=False):
-        segments = _validate_manifest(manifest)
-        prelude = _validate_prelude(manifest)
+                 source_audio=None, overwrite_existing=False,
+                 exec_context: execution_context.ExecutionContext=None):
+        segments = _validate_manifest(exec_context, manifest)
+        prelude = _validate_prelude(exec_context, manifest)
         selected = audio_source
         if selected == "plan":
             mode = manifest["compatibility"]["audio_mode"]
@@ -6605,7 +6684,7 @@ class MiniMaxH3ChainAssemble:
         generated_warning = ""
         if preserve_generated or selected == "generated":
             try:
-                generated_track = _generated_audio(manifest)
+                generated_track = _generated_audio(exec_context, manifest)
             except Exception as exc:
                 if selected == "generated":
                     raise
@@ -6645,14 +6724,18 @@ class MiniMaxH3ChainAssemble:
         prelude_frames = int(prelude["frame_count"]) if prelude is not None else 0
         total_output_frames = prelude_frames + extension_frames
         if audio is not None and prelude is not None:
-            audio = _audio_with_prelude(audio, extension_frames, prelude)
+            audio = _audio_with_prelude(
+                exec_context, audio, extension_frames, prelude)
         generated_sidecar_audio = generated_track if preserve_generated else None
         if generated_sidecar_audio is not None and prelude is not None:
             generated_sidecar_audio = _audio_with_prelude(
-                generated_sidecar_audio, extension_frames, prelude)
+                exec_context, generated_sidecar_audio, extension_frames,
+                prelude)
 
         run_name = _safe_name(manifest.get("run_name"), "h3_chain")
-        run_dir = os.path.join(_output_root(), "h3_chains", run_name)
+        run_dir = os.path.join(
+            _output_root(exec_context), "h3_chains", run_name
+        )
         final_dir = os.path.join(run_dir, "final")
         os.makedirs(final_dir, exist_ok=True)
         final_name = _safe_name(_expand_filename_date(filename), "final")
@@ -6671,15 +6754,19 @@ class MiniMaxH3ChainAssemble:
         segment_paths = []
         delivered_frames = []
         if prelude is not None:
-            segment_paths.append(_absolute_output_path(prelude["video"]))
+            segment_paths.append(
+                _absolute_output_path(exec_context, prelude["video"])
+            )
             delivered_frames.append(prelude_frames)
         for item in segments:
-            path = _absolute_output_path(item["segment"])
+            path = _absolute_output_path(exec_context, item["segment"])
             if not os.path.isfile(path):
                 raise FileNotFoundError("H3 chain segment is missing: %s" % path)
             segment_paths.append(path)
             delivered_frames.append(int(item["delivered_frames"]))
-        blend_records = _blend_video_records(manifest, segments, prelude)
+        blend_records = _blend_video_records(
+            exec_context, manifest, segments, prelude
+        )
         blend_enabled = bool(blend_records)
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg and av is None:
@@ -6692,7 +6779,7 @@ class MiniMaxH3ChainAssemble:
                 os.unlink(temporary)
         backend = "ffmpeg"
         try:
-            media_metadata = _manifest_media_metadata(manifest)
+            media_metadata = _manifest_media_metadata(exec_context, manifest)
             if blend_enabled:
                 _write_ffmetadata(metadata_tmp, media_metadata)
                 if ffmpeg:
@@ -6784,7 +6871,7 @@ class MiniMaxH3ChainAssemble:
             len(segments), " + existing-video prelude" if prelude else "",
             backend, blend_status, final_path, sidecar_status)
         _LOG.info("H3 Chain %s", status)
-        _publish_final_review_preview(manifest, final_path, status)
+        _publish_final_review_preview(exec_context, manifest, final_path, status)
         return {"ui": {"text": [status]}, "result": (final_path,)}
 
 
@@ -6800,6 +6887,7 @@ class MiniMaxH3ChainVideoOutput:
                                "ComfyUI's standard playback controls.",
                 }),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ()
@@ -6813,8 +6901,11 @@ class MiniMaxH3ChainVideoOutput:
     def IS_CHANGED(cls, *args, **kwargs):
         return float("NaN")
 
-    def preview(self, video_path):
-        path = _absolute_output_path(str(video_path or "").strip())
+    def preview(self, video_path,
+                exec_context: execution_context.ExecutionContext=None):
+        path = _absolute_output_path(
+            exec_context, str(video_path or "").strip()
+        )
         if not os.path.isfile(path):
             raise FileNotFoundError(
                 "H3 Chain Final Video Output could not find: %s" % path)
@@ -6823,7 +6914,7 @@ class MiniMaxH3ChainVideoOutput:
             raise ValueError(
                 "H3 Chain Final Video Output requires a browser-playable "
                 "video file, not %s." % path)
-        item = _video_output_item(path)
+        item = _video_output_item(exec_context, path)
         return {
             "ui": {
                 # PreviewVideo uses the standard image-preview payload with
@@ -6882,6 +6973,7 @@ class MiniMaxH3LTXRollingInput:
                                "maps exactly to three LTX temporal latents.",
                 }),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("IMAGE", LTX_ROLLING_CONTEXT_TYPE, "INT", "INT", "STRING")
@@ -6894,8 +6986,11 @@ class MiniMaxH3LTXRollingInput:
                    "current delivered H3 segment and the exact tail stored "
                    "in the previous accepted checkpoint.")
 
-    def prepare(self, current_segment, previous_checkpoint, context_frames):
-        segment_path = _absolute_output_path(str(current_segment or "").strip())
+    def prepare(self, current_segment, previous_checkpoint, context_frames,
+                exec_context: execution_context.ExecutionContext=None):
+        segment_path = _absolute_output_path(
+            exec_context, str(current_segment or "").strip()
+        )
         if not os.path.isfile(segment_path):
             raise FileNotFoundError(
                 "Incremental LTX current segment is missing: %s" % segment_path)
@@ -6908,7 +7003,7 @@ class MiniMaxH3LTXRollingInput:
             if _st_load is None:
                 raise RuntimeError(
                     "Incremental LTX checkpoint context requires safetensors.")
-            checkpoint_path = _absolute_output_path(checkpoint_value)
+            checkpoint_path = _absolute_output_path(exec_context, checkpoint_value)
             if not os.path.isfile(checkpoint_path):
                 raise FileNotFoundError(
                     "Incremental LTX previous checkpoint is missing: %s" %
@@ -6943,9 +7038,12 @@ class MiniMaxH3LTXRollingInput:
                 (images, images[-1:].repeat(padding, 1, 1, 1)), dim=0)
         rolling = {
             "format": "h3_ltx_rolling_context_v1",
-            "current_segment": _relative_output_path(segment_path),
+            "current_segment": _relative_output_path(exec_context, segment_path),
             "previous_checkpoint": (
-                _relative_output_path(_absolute_output_path(checkpoint_value))
+                _relative_output_path(
+                    exec_context,
+                    _absolute_output_path(exec_context, checkpoint_value),
+                )
                 if checkpoint_value else ""),
             "context_frames": carried,
             "delivered_frames": delivered,
@@ -6960,10 +7058,14 @@ class MiniMaxH3LTXRollingInput:
         return images, rolling, original_frames, delivered, status
 
 
-def _ltx_rolling_checkpoint_path(run_name: str, shot_index: int) -> str:
+def _ltx_rolling_checkpoint_path(
+    exec_context: execution_context.ExecutionContext,
+    run_name: str, shot_index: int
+) -> str:
     normalized = _safe_name(run_name, "h3_ltx_rolling")
     directory = os.path.join(
-        _run_dir({"run_name": normalized}), "enhanced_ltx", "checkpoints")
+        _run_dir(exec_context, {"run_name": normalized}),
+        "enhanced_ltx", "checkpoints")
     os.makedirs(directory, exist_ok=True)
     return os.path.join(directory, "clip_%04d.safetensors" % int(shot_index))
 
@@ -6982,6 +7084,7 @@ class MiniMaxH3LTXRollingInject:
                                "frames and are the recommended rolling context.",
                 }),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("LATENT", "STRING")
@@ -6991,13 +7094,16 @@ class MiniMaxH3LTXRollingInject:
     DESCRIPTION = ("Freeze the previous accepted LTX latent tail at the head "
                    "of the current enhancement target.")
 
-    def inject(self, latent, run_name, shot_index, context_latent_steps):
+    def inject(self, latent, run_name, shot_index, context_latent_steps,
+               exec_context: execution_context.ExecutionContext=None):
         shot_index = int(shot_index)
         if shot_index == 1:
             return latent, "LTX rolling context: first shot, no prior latent"
         if _st_load is None or torch is None:
             raise RuntimeError("Incremental LTX latent injection requires safetensors.")
-        previous_path = _ltx_rolling_checkpoint_path(run_name, shot_index - 1)
+        previous_path = _ltx_rolling_checkpoint_path(
+            exec_context, run_name, shot_index - 1
+        )
         if not os.path.isfile(previous_path):
             raise FileNotFoundError(
                 "Incremental LTX shot %d requires the previous enhancement "
@@ -7046,6 +7152,7 @@ class MiniMaxH3LTXRollingCheckpoint:
                 "shot_index": ("INT", {"default": 1, "min": 1, "max": 100000}),
                 "context_latent_steps": ("INT", {"default": 3, "min": 1, "max": 64}),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("LATENT", "STRING")
@@ -7055,7 +7162,8 @@ class MiniMaxH3LTXRollingCheckpoint:
     DESCRIPTION = ("Persist the accepted LTX latent tail for the next "
                    "incremental enhancement job.")
 
-    def save(self, latent, run_name, shot_index, context_latent_steps):
+    def save(self, latent, run_name, shot_index, context_latent_steps,
+             exec_context: execution_context.ExecutionContext=None):
         if _st_save is None or torch is None:
             raise RuntimeError("Incremental LTX checkpoint saving requires safetensors.")
         samples = latent.get("samples") if isinstance(latent, dict) else None
@@ -7064,7 +7172,9 @@ class MiniMaxH3LTXRollingCheckpoint:
         steps = int(context_latent_steps)
         if int(samples.shape[2]) < steps:
             raise ValueError("Incremental LTX output is shorter than its context.")
-        path = _ltx_rolling_checkpoint_path(run_name, int(shot_index))
+        path = _ltx_rolling_checkpoint_path(
+            exec_context, run_name, int(shot_index)
+        )
         temporary = "%s.%s.tmp" % (path, uuid.uuid4().hex)
         try:
             _st_save({
@@ -7144,7 +7254,8 @@ def _steer_sequence(value: Any) -> dict[str, Any]:
     return value
 
 
-def _steer_resume_state(plan: dict[str, Any], start_clip: int,
+def _steer_resume_state(exec_context: execution_context.ExecutionContext,
+                        plan: dict[str, Any], start_clip: int,
                         sequence: dict[str, Any]) -> dict[str, Any]:
     """Resume from revisions pinned by the accepted sequence token.
 
@@ -7174,7 +7285,7 @@ def _steer_resume_state(plan: dict[str, Any], start_clip: int,
             raise ValueError(
                 "Steerable H3 predecessor %d was generated from different "
                 "settings, prompts, seeds, or durations." % index)
-        _verify_segment_artifacts(segment, index)
+        _verify_segment_artifacts(exec_context, segment, index)
         restored = _public_segment(segment)
         for key, value in _prompt_fields(plan, index).items():
             restored.setdefault(key, value)
@@ -7182,7 +7293,7 @@ def _steer_resume_state(plan: dict[str, Any], start_clip: int,
         last_segment = segment
     if last_segment is None:
         raise RuntimeError("Steerable H3 predecessor checkpoint is unavailable.")
-    checkpoint = _absolute_output_path(str(last_segment["checkpoint"]))
+    checkpoint = _absolute_output_path(exec_context, str(last_segment["checkpoint"]))
     tensors = _st_load(checkpoint)
     required = {"context_frames", "video", "audio"}
     missing = sorted(required - set(tensors))
@@ -7210,7 +7321,8 @@ def _steer_resume_state(plan: dict[str, Any], start_clip: int,
     }
 
 
-def _steer_state(sequence: dict[str, Any], shot_name: str, prompt: str,
+def _steer_state(exec_context: execution_context.ExecutionContext,
+                 sequence: dict[str, Any], shot_name: str, prompt: str,
                  seed: int, raw_frames: int, steps: int) -> tuple[
                      dict[str, Any], dict[str, Any]]:
     sequence = _steer_sequence(sequence)
@@ -7269,8 +7381,8 @@ def _steer_state(sequence: dict[str, Any], shot_name: str, prompt: str,
         video_blend_frames=0,
         continuation_mode="sliding_history",
     )
-    state = (_steer_resume_state(plan, index, sequence)
-             if index > 1 else _initial_state(plan, index, index))
+    state = (_steer_resume_state(exec_context, plan, index, sequence)
+             if index > 1 else _initial_state(exec_context, plan, index, index))
     return state, plan["shots"][index - 1]
 
 
@@ -7360,10 +7472,11 @@ def _steer_cache_key(sequence: dict[str, Any], shot: dict[str, Any],
     return _fingerprint(contract)
 
 
-def _steer_cached_result(sequence: dict[str, Any], state: dict[str, Any],
+def _steer_cached_result(exec_context: execution_context.ExecutionContext,
+                         sequence: dict[str, Any], state: dict[str, Any],
                          cache_key: str) -> tuple[Any, ...] | None:
     index = int(state["index"])
-    lookup = _steer_enhanced_paths(
+    lookup = _steer_enhanced_paths(exec_context,
         str(state["plan"]["run_name"]), index, "lookup")
     try:
         payload = _read_json(lookup["metadata"])
@@ -7375,7 +7488,9 @@ def _steer_cached_result(sequence: dict[str, Any], state: dict[str, Any],
     record = payload.get("segment")
     if not isinstance(record, dict) or int(record.get("index", -1)) != index:
         return None
-    path = _absolute_output_path(str(record.get("enhanced_segment") or ""))
+    path = _absolute_output_path(
+        exec_context, str(record.get("enhanced_segment") or "")
+    )
     expected_hash = str(record.get("enhanced_segment_sha256") or "")
     if (not os.path.isfile(path) or not expected_hash or
             _file_sha256(path) != expected_hash):
@@ -7384,7 +7499,7 @@ def _steer_cached_result(sequence: dict[str, Any], state: dict[str, Any],
     if not isinstance(h3_segment, dict):
         return None
     try:
-        _verify_segment_artifacts(h3_segment, index)
+        _verify_segment_artifacts(exec_context, h3_segment, index)
     except (FileNotFoundError, OSError, ValueError):
         return None
     if InputImpl is None:
@@ -7589,10 +7704,12 @@ def _steer_fit_audio(audio: Any, frame_count: int,
     }
 
 
-def _steer_enhanced_paths(run_name: str, index: int,
+def _steer_enhanced_paths(exec_context: execution_context.ExecutionContext,
+                          run_name: str, index: int,
                           revision: str) -> dict[str, str]:
     root = os.path.join(
-        _run_dir({"run_name": _safe_name(run_name)}), "enhanced")
+        _run_dir(exec_context, {"run_name": _safe_name(run_name)}),
+        "enhanced")
     return {
         "segment": os.path.join(
             root, "segments", "clip_%04d.%s.mp4" % (index, revision)),
@@ -7644,6 +7761,7 @@ class MiniMaxH3SteerAcceptRaw:
                 "state": (STATE_TYPE,),
                 "segment": (SEGMENT_TYPE,),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (STEER_SEQUENCE_TYPE, "VIDEO", "STRING", "STRING")
@@ -7654,7 +7772,8 @@ class MiniMaxH3SteerAcceptRaw:
         "Accept native H3 frames directly, bypassing LTX enhancement and "
         "RIFE interpolation while retaining the continuation checkpoint.")
 
-    def accept(self, sequence, state, segment):
+    def accept(self, sequence, state, segment,
+               exec_context: execution_context.ExecutionContext=None):
         sequence = _steer_sequence(sequence)
         if str(sequence.get("output_profile")) != "raw_h3":
             raise ValueError(
@@ -7667,9 +7786,9 @@ class MiniMaxH3SteerAcceptRaw:
                 (index, index - 1, len(sequence["segments"])))
         if int(segment.get("index", -1)) != index:
             raise ValueError("Steerable H3 raw accept received the wrong segment.")
-        _verify_segment_artifacts(segment, index)
+        _verify_segment_artifacts(exec_context, segment, index)
 
-        path = _absolute_output_path(str(segment["segment"]))
+        path = _absolute_output_path(exec_context, str(segment["segment"]))
         delivered_count = int(segment["delivered_frames"])
         record = {
             "index": index,
@@ -7678,7 +7797,7 @@ class MiniMaxH3SteerAcceptRaw:
             "h3_segment": _public_segment(segment),
             # Preserve the established steerable record contract so caching
             # and assembly can consume either enhanced or native segments.
-            "enhanced_segment": _relative_output_path(path),
+            "enhanced_segment": _relative_output_path(exec_context, path),
             "enhanced_segment_sha256": str(segment["segment_sha256"]),
             "enhanced_frames": delivered_count,
             "enhanced_fps": FPS,
@@ -7692,7 +7811,7 @@ class MiniMaxH3SteerAcceptRaw:
         updated["total_enhanced_frames"] = sum(
             int(item["enhanced_frames"]) for item in updated["segments"])
 
-        paths = _steer_enhanced_paths(
+        paths = _steer_enhanced_paths(exec_context,
             state["plan"]["run_name"], index, str(segment["revision"]))
         _atomic_json(paths["metadata"], {
             "format": STEER_CACHE_FORMAT,
@@ -7724,6 +7843,7 @@ class MiniMaxH3SteerAcceptEnhanced:
             "optional": {
                 "audio": ("AUDIO",),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (STEER_SEQUENCE_TYPE, "VIDEO", "STRING", "STRING")
@@ -7735,7 +7855,7 @@ class MiniMaxH3SteerAcceptEnhanced:
         "enhanced segment, and emit the disk-backed token for the next shot.")
 
     def accept(self, sequence, state, segment, images, rolling_context,
-               audio=None):
+               audio=None, exec_context: execution_context.ExecutionContext=None):
         sequence = _steer_sequence(sequence)
         index = int(state["index"])
         if len(sequence["segments"]) != index - 1:
@@ -7764,7 +7884,7 @@ class MiniMaxH3SteerAcceptEnhanced:
             audio, delivered_count, STEER_ENHANCED_FPS)
 
         revision = uuid.uuid4().hex
-        paths = _steer_enhanced_paths(
+        paths = _steer_enhanced_paths(exec_context,
             state["plan"]["run_name"], index, revision)
         os.makedirs(os.path.dirname(paths["segment"]), exist_ok=True)
         metadata = {
@@ -7784,7 +7904,7 @@ class MiniMaxH3SteerAcceptEnhanced:
             "id": str(segment["id"]),
             "revision": revision,
             "h3_segment": _public_segment(segment),
-            "enhanced_segment": _relative_output_path(paths["segment"]),
+            "enhanced_segment": _relative_output_path(exec_context, paths["segment"]),
             "enhanced_segment_sha256": _file_sha256(paths["segment"]),
             "enhanced_frames": delivered_count,
             "enhanced_fps": STEER_ENHANCED_FPS,
@@ -7857,6 +7977,7 @@ class MiniMaxH3SteerableSegment:
                 "reference_video_audio": ("AUDIO",),
                 "reference_audio": ("AUDIO",),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (STEER_SEQUENCE_TYPE, "VIDEO", "STRING", "STRING")
@@ -7875,11 +7996,13 @@ class MiniMaxH3SteerableSegment:
                  reference_image_2=None, reference_image_3=None,
                  reference_video=None, reference_video_audio=None,
                  reference_audio=None, relay_model=None,
-                 reference_images_extra=None):
+                 reference_images_extra=None,
+                 exec_context: execution_context.ExecutionContext=None):
         if GraphBuilder is None:
             raise RuntimeError("Steerable H3 Segment requires ComfyUI GraphBuilder.")
         state, shot = _steer_state(
-            sequence, shot_name, prompt, seed, raw_frames, h3_steps)
+            exec_context, sequence, shot_name, prompt, seed, raw_frames,
+            h3_steps)
         index = int(state["index"])
         cache_key = _steer_cache_key(
             sequence, shot, ref_image_size,
@@ -7891,7 +8014,7 @@ class MiniMaxH3SteerableSegment:
             reference_video_audio=reference_video_audio,
             reference_audio=reference_audio,
             reference_images_extra=reference_images_extra)
-        cached = _steer_cached_result(sequence, state, cache_key)
+        cached = _steer_cached_result(exec_context, sequence, state, cache_key)
         if cached is not None:
             return cached
         state["steer_cache_key"] = cache_key
@@ -8286,6 +8409,7 @@ class MiniMaxH3SteerAssemble:
                     "default": 256, "min": 64, "max": 512,
                 }),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("STRING", "STRING")
@@ -8301,7 +8425,8 @@ class MiniMaxH3SteerAssemble:
     def IS_CHANGED(cls, *args, **kwargs):
         return float("NaN")
 
-    def assemble(self, sequence, filename, audio_bitrate):
+    def assemble(self, sequence, filename, audio_bitrate,
+                 exec_context: execution_context.ExecutionContext=None):
         sequence = _steer_sequence(sequence)
         records = sequence["segments"]
         if not records:
@@ -8312,7 +8437,9 @@ class MiniMaxH3SteerAssemble:
         for expected, record in enumerate(records, 1):
             if int(record.get("index", -1)) != expected:
                 raise ValueError("Steerable H3 sequence order is invalid.")
-            path = _absolute_output_path(record["enhanced_segment"])
+            path = _absolute_output_path(
+                exec_context, record["enhanced_segment"]
+            )
             if not os.path.isfile(path):
                 raise FileNotFoundError(
                     "Steerable enhanced segment is missing: %s" % path)
@@ -8334,7 +8461,7 @@ class MiniMaxH3SteerAssemble:
             "raw" if str(sequence.get("output_profile")) == "raw_h3"
             else "enhanced")
         final_dir = os.path.join(
-            _output_root(), "h3_chains", sequence["run_name"],
+            _output_root(exec_context), "h3_chains", sequence["run_name"],
             output_kind, "final")
         os.makedirs(final_dir, exist_ok=True)
         final_name = _safe_name(
@@ -8357,7 +8484,9 @@ class MiniMaxH3SteerAssemble:
                 "-map", "0:v:0", "-c", "copy", "-an",
                 "-movflags", "use_metadata_tags+faststart", silent,
             ])
-            generated = _generated_audio({"segments": h3_segments})
+            generated = _generated_audio(
+                exec_context, {"segments": h3_segments}
+            )
             waveform, sample_rate = _validate_audio(
                 generated, "Steerable H3 assembled audio")
             required = int(round(
@@ -8388,7 +8517,7 @@ class MiniMaxH3SteerAssemble:
             total_frames / float(output_fps), final_path)
         return {
             "ui": {
-                "images": [_video_output_item(final_path)],
+                "images": [_video_output_item(exec_context, final_path)],
                 "animated": (True,),
                 "text": [status],
             },
@@ -8397,14 +8526,17 @@ class MiniMaxH3SteerAssemble:
 
 
 def _assemble_review_partial(
+    exec_context: execution_context.ExecutionContext,
     state: dict[str, Any],
     segment: dict[str, Any],
     audio_source: str,
     source_audio: dict[str, Any] | None,
 ) -> tuple[str, str]:
-    manifest = _partial_manifest(state, segment)
+    manifest = _partial_manifest(exec_context, state, segment)
     index = int(segment["index"])
-    partial_dir = os.path.join(_run_dir(state["plan"]), "partial")
+    partial_dir = os.path.join(
+        _run_dir(exec_context, state["plan"]), "partial"
+    )
     manifest_path = os.path.join(
         partial_dir, "through_clip_%04d.manifest.json" % index)
     _atomic_json(manifest_path, manifest)
@@ -8423,7 +8555,7 @@ def _assemble_review_partial(
     try:
         result = assembler.assemble(
             manifest, selected, filename, 192, source_audio,
-            overwrite_existing=True)
+            overwrite_existing=True, exec_context=exec_context)
     except Exception as audio_error:
         if selected == "none":
             raise
@@ -8432,7 +8564,7 @@ def _assemble_review_partial(
             audio_error)
         result = assembler.assemble(
             manifest, "none", filename, 192, source_audio,
-            overwrite_existing=True)
+            overwrite_existing=True, exec_context=exec_context)
         warning = "audio unavailable, so the partial video is silent (%s)" % audio_error
     return str(result["result"][0]), warning
 
@@ -8445,7 +8577,8 @@ async def _submit_review_decision(request):
                                  status=400)
     token = str(body.get("token") or "")
     pending = _PENDING_REVIEWS.get(token)
-    if pending is None:
+    exec_context = execution_context.ExecutionContext(request)
+    if pending is None or pending["user_hash"] != exec_context.user_hash:
         return web.json_response(
             {"error": "This H3 review is no longer pending."}, status=404)
     future = pending["future"]
@@ -8522,13 +8655,15 @@ async def _submit_review_decision(request):
     })
 
 
-async def _list_pending_reviews(_request):
+async def _list_pending_reviews(request):
+    exec_context = execution_context.ExecutionContext(request)
     reviews = []
     # HTTP and execution can run on different threads/loops. Snapshot first so
     # a review resolving during recovery cannot invalidate this iteration and
     # turn a browser's reconnect GET into an intermittent 500 response.
     for item in list(_PENDING_REVIEWS.values()):
-        if item["future"].done():
+        if (item["future"].done()
+                or item["user_hash"] != exec_context.user_hash):
             continue
         payload = dict(item["public"])
         payload["server_now"] = time.time()
@@ -8559,6 +8694,7 @@ def _checkpoint_review_preview(
 
 
 def _checkpoint_revision_owned_paths(
+        exec_context: execution_context.ExecutionContext,
         metadata_path: str, segment: dict[str, Any],
         review_dir: str) -> list[str]:
     """Return only immutable files owned by one checkpoint revision."""
@@ -8567,7 +8703,7 @@ def _checkpoint_revision_owned_paths(
                 "blend_segment", "revision_metadata"):
         value = segment.get(key)
         if isinstance(value, str) and value:
-            paths.add(_absolute_output_path(value))
+            paths.add(_absolute_output_path(exec_context, value))
     index = int(segment.get("index", 0))
     video_hash = str(segment.get("segment_sha256") or "")[:12]
     if index > 0 and video_hash and os.path.isdir(review_dir):
@@ -8579,10 +8715,11 @@ def _checkpoint_revision_owned_paths(
 
 
 def _checkpoint_revision_size(
+        exec_context: execution_context.ExecutionContext,
         metadata_path: str, segment: dict[str, Any], review_dir: str) -> int:
     total = 0
     for path in _checkpoint_revision_owned_paths(
-            metadata_path, segment, review_dir):
+            exec_context, metadata_path, segment, review_dir):
         try:
             total += os.path.getsize(path)
         except OSError:
@@ -8615,6 +8752,7 @@ def _checkpoint_review_is_shared(
 
 
 def _load_checkpoint_revision(
+        exec_context: execution_context.ExecutionContext,
         run_name: str, scene: Any, revision: Any
 ) -> tuple[dict[str, Any], str]:
     index = int(scene)
@@ -8624,7 +8762,7 @@ def _load_checkpoint_revision(
     if re.fullmatch(r"[0-9a-f]{32}", token) is None:
         raise ValueError("Checkpoint revision must be a 32-character revision id.")
     checkpoint_dir = os.path.join(
-        _output_root(), "h3_chains", run_name, "checkpoints")
+        _output_root(exec_context), "h3_chains", run_name, "checkpoints")
     metadata_path = os.path.join(
         checkpoint_dir, "clip_%04d.%s.json" % (index, token))
     if not os.path.isfile(metadata_path):
@@ -8643,13 +8781,16 @@ def _load_checkpoint_revision(
         raise ValueError("Checkpoint revision belongs to a different scene.")
     if str(segment.get("revision") or "").lower() != token:
         raise ValueError("Checkpoint revision id does not match its metadata.")
-    _verify_segment_artifacts(segment, index)
+    _verify_segment_artifacts(exec_context, segment, index)
     return metadata, metadata_path
 
 
-def _active_checkpoint_revision(run_name: str, scene: int) -> str:
+def _active_checkpoint_revision(
+    exec_context: execution_context.ExecutionContext,
+    run_name: str, scene: int
+) -> str:
     canonical = os.path.join(
-        _output_root(), "h3_chains", run_name, "checkpoints",
+        _output_root(exec_context), "h3_chains", run_name, "checkpoints",
         "clip_%04d.json" % int(scene))
     if not os.path.isfile(canonical):
         return ""
@@ -8661,7 +8802,10 @@ def _active_checkpoint_revision(run_name: str, scene: int) -> str:
         return ""
 
 
-def _checkpoint_plan_revision(segment: dict[str, Any]) -> dict[str, Any]:
+def _checkpoint_plan_revision(
+    exec_context: execution_context.ExecutionContext,
+    segment: dict[str, Any]
+) -> dict[str, Any]:
     return {
         "scene": int(segment["index"]),
         "scene_id": str(segment.get("id") or ""),
@@ -8671,11 +8815,15 @@ def _checkpoint_plan_revision(segment: dict[str, Any]) -> dict[str, Any]:
         "seed": str(segment.get("seed") or "0"),
         "steps": int(segment.get("steps", 0)),
         "raw_frames": int(segment.get("raw_frames", 0)),
-        "video": _video_output_item(_absolute_output_path(segment["segment"])),
+        "video": _video_output_item(
+            exec_context,
+            _absolute_output_path(exec_context, segment["segment"]),
+        ),
     }
 
 
 async def _restore_checkpoint_revisions(request):
+    exec_context = execution_context.ExecutionContext(request)
     try:
         body = await request.json()
     except (json.JSONDecodeError, TypeError):
@@ -8711,7 +8859,7 @@ async def _restore_checkpoint_revisions(request):
         prompt_prefix = None
         for scene in range(1, resume_scene):
             metadata, metadata_path = _load_checkpoint_revision(
-                run_name, scene, by_scene[scene])
+                exec_context, run_name, scene, by_scene[scene])
             current_compatibility = metadata.get("compatibility")
             if compatibility is None:
                 compatibility = current_compatibility
@@ -8746,7 +8894,7 @@ async def _restore_checkpoint_revisions(request):
             loaded.append((scene, metadata, metadata_path))
 
         checkpoint_dir = os.path.join(
-            _output_root(), "h3_chains", run_name, "checkpoints")
+            _output_root(exec_context), "h3_chains", run_name, "checkpoints")
         originals = {}
         committed = []
         try:
@@ -8771,7 +8919,7 @@ async def _restore_checkpoint_revisions(request):
             raise
 
         restored = [
-            _checkpoint_plan_revision(metadata["segment"])
+            _checkpoint_plan_revision(exec_context, metadata["segment"])
             for _scene, metadata, _metadata_path in loaded
         ]
         return web.json_response({
@@ -8789,6 +8937,7 @@ async def _restore_checkpoint_revisions(request):
 
 
 async def _delete_checkpoint_revision(request):
+    exec_context = execution_context.ExecutionContext(request)
     try:
         body = await request.json()
     except (json.JSONDecodeError, TypeError):
@@ -8801,16 +8950,16 @@ async def _delete_checkpoint_revision(request):
             raise ValueError("A non-empty H3 chain run_name is required.")
         scene = int(body.get("scene", 0))
         revision = str(body.get("revision") or "").strip().lower()
-        if _active_checkpoint_revision(run_name, scene) == revision:
+        if _active_checkpoint_revision(exec_context, run_name, scene) == revision:
             return web.json_response(
                 {"error": "The active checkpoint revision cannot be deleted. "
                           "Restore a different revision first."}, status=409)
         metadata, metadata_path = _load_checkpoint_revision(
-            run_name, scene, revision)
-        run_dir = os.path.join(_output_root(), "h3_chains", run_name)
+            exec_context, run_name, scene, revision)
+        run_dir = os.path.join(_output_root(exec_context), "h3_chains", run_name)
         review_dir = os.path.join(run_dir, "reviews")
         owned = _checkpoint_revision_owned_paths(
-            metadata_path, metadata["segment"], review_dir)
+            exec_context, metadata_path, metadata["segment"], review_dir)
         checkpoint_dir = os.path.join(run_dir, "checkpoints")
         if _checkpoint_review_is_shared(
                 checkpoint_dir, metadata_path, metadata["segment"]):
@@ -8886,14 +9035,15 @@ async def _delete_checkpoint_revision(request):
 
 
 async def _list_saved_checkpoints(request):
+    exec_context = execution_context.ExecutionContext(request)
     run_name = _safe_name(request.query.get("run_name", ""), "")
     if not run_name:
         return web.json_response(
             {"error": "A non-empty H3 chain run_name is required."}, status=400)
     checkpoint_dir = os.path.join(
-        _output_root(), "h3_chains", run_name, "checkpoints")
+        _output_root(exec_context), "h3_chains", run_name, "checkpoints")
     review_dir = os.path.join(
-        _output_root(), "h3_chains", run_name, "reviews")
+        _output_root(exec_context), "h3_chains", run_name, "reviews")
     try:
         review_filenames = os.listdir(review_dir) if os.path.isdir(review_dir) else []
     except OSError:
@@ -8913,8 +9063,8 @@ async def _list_saved_checkpoints(request):
                 index = int(segment.get("index", int(match.group(1))))
                 if index != int(match.group(1)):
                     continue
-                segment_path = _absolute_output_path(segment["segment"])
-                checkpoint_path = _absolute_output_path(segment["checkpoint"])
+                segment_path = _absolute_output_path(exec_context, segment["segment"])
+                checkpoint_path = _absolute_output_path(exec_context, segment["checkpoint"])
                 ready = (os.path.isfile(segment_path) and
                          os.path.isfile(checkpoint_path))
                 item = {
@@ -8927,16 +9077,16 @@ async def _list_saved_checkpoints(request):
                     "delivered_frames": int(segment.get("delivered_frames", 0)),
                 }
                 if os.path.isfile(segment_path):
-                    item["video"] = _video_output_item(segment_path)
+                    item["video"] = _video_output_item(exec_context, segment_path)
                     preview = _checkpoint_review_preview(
                         index, segment, review_dir, review_filenames)
                     if preview is not None:
-                        item["preview_video"] = _video_output_item(preview)
+                        item["preview_video"] = _video_output_item(exec_context, preview)
                 partial_path = os.path.join(
-                    _output_root(), "h3_chains", run_name, "final",
+                    _output_root(exec_context), "h3_chains", run_name, "final",
                     "partial_through_clip_%04d.mp4" % index)
                 if os.path.isfile(partial_path):
-                    item["partial_video"] = _video_output_item(partial_path)
+                    item["partial_video"] = _video_output_item(exec_context, partial_path)
                 checkpoints.append(item)
             except (OSError, TypeError, ValueError, json.JSONDecodeError,
                     KeyError):
@@ -8961,12 +9111,12 @@ async def _list_saved_checkpoints(request):
                 if (index != int(match.group(1)) or
                         revision != match.group(2)):
                     continue
-                segment_path = _absolute_output_path(segment["segment"])
-                checkpoint_path = _absolute_output_path(segment["checkpoint"])
+                segment_path = _absolute_output_path(exec_context, segment["segment"])
+                checkpoint_path = _absolute_output_path(exec_context, segment["checkpoint"])
                 ready = (os.path.isfile(segment_path) and
                          os.path.isfile(checkpoint_path))
                 size_bytes = _checkpoint_revision_size(
-                    metadata_path, segment, review_dir)
+                    exec_context, metadata_path, segment, review_dir)
                 item = {
                     "scene": index,
                     "scene_id": str(
@@ -8993,11 +9143,11 @@ async def _list_saved_checkpoints(request):
                     item["prompt_preview"] = re.sub(
                         r"\s+", " ", prompt)[:180]
                 if os.path.isfile(segment_path):
-                    item["video"] = _video_output_item(segment_path)
+                    item["video"] = _video_output_item(exec_context, segment_path)
                     preview = _checkpoint_review_preview(
                         index, segment, review_dir, review_filenames)
                     if preview is not None:
-                        item["preview_video"] = _video_output_item(preview)
+                        item["preview_video"] = _video_output_item(exec_context, preview)
                 revisions_by_key[(index, revision)] = item
             except (OSError, TypeError, ValueError, json.JSONDecodeError,
                     KeyError):
@@ -9013,6 +9163,7 @@ async def _list_saved_checkpoints(request):
 
 
 async def _open_run_folder(request):
+    exec_context = execution_context.ExecutionContext(request)
     try:
         body = await request.json()
     except Exception:
@@ -9025,7 +9176,7 @@ async def _open_run_folder(request):
             status=400)
     try:
         payload = await asyncio.to_thread(
-            _open_run_output_directory, body.get("run_name"))
+            _open_run_output_directory, exec_context, body.get("run_name"))
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=400)
     except OSError as exc:
@@ -9036,10 +9187,11 @@ async def _open_run_folder(request):
 
 
 async def _get_prompt_history(request):
+    exec_context = execution_context.ExecutionContext(request)
     run_name = request.query.get("run_name", "")
     scene_id = request.query.get("scene_id", "")
     revision = request.query.get("revision", "")
-    store = PromptHistoryStore(_output_root())
+    store = PromptHistoryStore(_output_root(exec_context))
     try:
         if revision:
             payload = await asyncio.to_thread(
@@ -9052,6 +9204,7 @@ async def _get_prompt_history(request):
 
 
 async def _update_prompt_history(request):
+    exec_context = execution_context.ExecutionContext(request)
     try:
         body = await request.json()
     except Exception:
@@ -9063,7 +9216,7 @@ async def _update_prompt_history(request):
             {"error": "The prompt-history request must contain a JSON object."},
             status=400)
     action = str(body.get("action") or "")
-    store = PromptHistoryStore(_output_root())
+    store = PromptHistoryStore(_output_root(exec_context))
     try:
         if action == "save":
             payload = await asyncio.to_thread(
@@ -9083,10 +9236,13 @@ async def _update_prompt_history(request):
     return web.json_response(payload)
 
 
-async def _list_saved_runs(_request):
+async def _list_saved_runs(request):
+    exec_context = execution_context.ExecutionContext(request)
     try:
         runs = await asyncio.to_thread(
-            RunArchiveManager(_output_root(), _input_root()).list_runs)
+            RunArchiveManager(
+                _output_root(exec_context), _input_root(exec_context)
+            ).list_runs)
     except OSError as exc:
         return web.json_response(
             {"error": "Could not scan H3 runs: %s" % exc}, status=500)
@@ -9094,16 +9250,20 @@ async def _list_saved_runs(_request):
 
 
 async def _load_saved_run(request):
+    exec_context = execution_context.ExecutionContext(request)
     run_name = request.query.get("run_name", "")
     try:
         payload = await asyncio.to_thread(
-            RunArchiveManager(_output_root(), _input_root()).load_run, run_name)
+            RunArchiveManager(
+                _output_root(exec_context), _input_root(exec_context)
+            ).load_run, run_name)
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         return web.json_response({"error": str(exc)}, status=400)
     return web.json_response(payload)
 
 
 async def _save_run_assets(request):
+    exec_context = execution_context.ExecutionContext(request)
     try:
         body = await request.json()
     except (json.JSONDecodeError, TypeError):
@@ -9114,7 +9274,9 @@ async def _save_run_assets(request):
             {"error": "The asset request must contain a JSON object."}, status=400)
     try:
         payload = await asyncio.to_thread(
-            RunAssetStore(_output_root(), _input_root()).save,
+            RunAssetStore(
+                _output_root(exec_context), _input_root(exec_context)
+            ).save,
             body.get("run_name"), body.get("bindings"), {
                 "images": bool(body.get("archive_images", True)),
                 "audio": bool(body.get("archive_audio", True)),
@@ -9126,6 +9288,7 @@ async def _save_run_assets(request):
 
 
 async def _optimize_scene_prompt(request):
+    exec_context = execution_context.ExecutionContext(request)
     try:
         body = await request.json()
     except (json.JSONDecodeError, TypeError):
@@ -9133,7 +9296,7 @@ async def _optimize_scene_prompt(request):
             {"error": "The prompt optimizer request must contain JSON."},
             status=400)
     try:
-        payload = await optimize_prompt_payload(body)
+        payload = await optimize_prompt_payload(body, exec_context.user_hash)
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=400)
     except RuntimeError as exc:

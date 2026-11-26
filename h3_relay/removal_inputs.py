@@ -5,6 +5,9 @@ import hashlib
 import json
 from pathlib import Path
 
+import execution_context
+import folder_paths
+
 from . import removal_cache
 
 VERSION = 1
@@ -22,9 +25,8 @@ MODEL_FIELDS = {"ckpt_name": "checkpoints", "unet_name": "diffusion_models",
                 "clip_name2": "text_encoders"}
 
 
-def signature(execution_prompt, node_id, expand_pixels, input_names=None):
+def signature(exec_context: execution_context.ExecutionContext, execution_prompt, node_id, expand_pixels, input_names=None):
     """Use upstream settings and real source bytes, before resolving tensors."""
-    import folder_paths
     graph = execution_prompt or {}
     own = graph.get(str(node_id))
     if not own:
@@ -47,12 +49,12 @@ def signature(execution_prompt, node_id, expand_pixels, input_names=None):
             files = {}
             if kind in {"LoadVideo", "LoadImage"}:
                 field = "file" if kind == "LoadVideo" else "image"
-                path = Path(folder_paths.get_annotated_filepath(node["inputs"][field]))
+                path = Path(folder_paths.get_annotated_filepath(node["inputs"][field], exec_context.user_hash))
                 files[field] = {"sha256": removal_cache.file_hash(path)}
             for field, category in MODEL_FIELDS.items():
                 name = node["inputs"].get(field)
                 if isinstance(name, str):
-                    path = folder_paths.get_full_path(category, name)
+                    path = folder_paths.get_full_path(exec_context, category, name)
                     if not path:
                         raise LookupError("Model file is unavailable")
                     stat = Path(path).stat()
@@ -76,25 +78,25 @@ def signature(execution_prompt, node_id, expand_pixels, input_names=None):
         return None
 
 
-def paths(scope, key):
+def paths(exec_context: execution_context.ExecutionContext, scope, key):
     import re
     if not re.fullmatch(r"[0-9a-f]{64}", scope) or not re.fullmatch(r"[0-9a-f]{64}", key):
         raise ValueError("Invalid prepared-mask cache key")
-    directory = removal_cache.root() / "prepared" / scope
+    directory = removal_cache.root(exec_context) / "prepared" / scope
     directory.mkdir(parents=True, exist_ok=True)
     return directory / (key + ".json"), directory / (key + ".pt")
 
 
-def available(scope, key):
+def available(exec_context: execution_context.ExecutionContext, scope, key):
     if not key:
         return False
-    metadata, tensor = paths(scope, key)
+    metadata, tensor = paths(exec_context, scope, key)
     return metadata.is_file() and tensor.is_file()
 
 
-def save(scope, key, frames):
+def save(exec_context: execution_context.ExecutionContext, scope, key, frames):
     import torch
-    metadata, tensor = paths(scope, key)
+    metadata, tensor = paths(exec_context, scope, key)
     temporary = tensor.with_suffix(".part")
     frames = frames.detach().cpu().contiguous()
     torch.save({"frames": frames}, temporary)
@@ -108,9 +110,9 @@ def save(scope, key, frames):
     return data
 
 
-def load(scope, key):
+def load(exec_context: execution_context.ExecutionContext, scope, key):
     import torch
-    metadata, tensor = paths(scope, key)
+    metadata, tensor = paths(exec_context, scope, key)
     data = json.loads(metadata.read_text())
     if (data.get("version"), data.get("scope"), data.get("key")) != (VERSION, scope, key):
         raise ValueError("Prepared-mask cache ownership does not match")

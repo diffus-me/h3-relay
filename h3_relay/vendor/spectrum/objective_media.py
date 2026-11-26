@@ -17,6 +17,9 @@ from typing import Any, Iterable
 
 import torch
 import torch.nn.functional as F
+import folder_paths
+
+import execution_context
 
 SCHEMA_VERSION = 1
 STORE_DIRECTORY_NAME = "spectrum_h3/objective_media/v1"
@@ -101,22 +104,10 @@ class PersistedObjectiveReport:
     aggregate_markdown_path: Path
 
 
-def default_store_root() -> Path:
-    try:
-        import folder_paths
-
-        system_directory = getattr(folder_paths, "get_system_user_directory", None)
-        if callable(system_directory):
-            base = Path(system_directory("cache"))
-        else:
-            user_directory = getattr(folder_paths, "get_user_directory", None)
-            if callable(user_directory):
-                base = Path(user_directory()) / "__cache"
-            else:
-                base = Path(folder_paths.user_directory) / "__cache"
-    except (ImportError, AttributeError, TypeError, ValueError):
-        base = Path.cwd() / "user" / "__cache"
-    return base / STORE_DIRECTORY_NAME
+def default_store_root(exec_context: execution_context.ExecutionContext) -> Path:
+    return Path(
+        folder_paths.get_system_user_directory(exec_context, "cache")
+    ) / STORE_DIRECTORY_NAME
 
 
 def _atomic_write_text(path: Path, value: str) -> None:
@@ -1270,8 +1261,9 @@ def persist_objective_report(
     report: dict[str, Any],
     *,
     root: Path | None = None,
+    exec_context: execution_context.ExecutionContext | None = None,
 ) -> PersistedObjectiveReport:
-    root = Path(root) if root is not None else default_store_root()
+    root = Path(root) if root is not None else default_store_root(exec_context)
     group_id = str(report["group_id"])
     safe_benchmark = "".join(character if character.isalnum() or character in "-_" else "_" for character in report["benchmark_id"])
     digest = hashlib.sha256(_canonical_json(report).encode("utf-8")).hexdigest()[:12]

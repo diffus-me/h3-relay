@@ -13,6 +13,7 @@ import re
 import shutil
 from pathlib import Path
 
+import execution_context
 import folder_paths
 
 
@@ -22,18 +23,14 @@ REVISION_RE = re.compile(r"clip_(\d{4})\.([0-9a-f]{32})(?:\.|$)")
 HEX_REVISION_RE = re.compile(r"\b[0-9a-f]{32}\b")
 
 
-def cache_root() -> str:
-    if hasattr(folder_paths, "get_system_user_directory"):
-        root = folder_paths.get_system_user_directory("h3_relay_cache")
-    else:
-        root = os.path.join(
-            folder_paths.get_user_directory(), "__h3_relay_cache"
-        )
-    return os.path.realpath(root)
+def cache_root(exec_context: execution_context.ExecutionContext) -> str:
+    return os.path.realpath(
+        folder_paths.get_system_user_directory(exec_context, "h3_relay_cache")
+    )
 
 
-def cache_path(*parts: str) -> str:
-    root = cache_root()
+def cache_path(exec_context: execution_context.ExecutionContext, *parts: str) -> str:
+    root = cache_root(exec_context)
     path = os.path.realpath(os.path.join(root, *[str(part) for part in parts]))
     if os.path.commonpath([root, path]) != root:
         raise ValueError("H3 Relay cache path escapes its managed root.")
@@ -51,29 +48,29 @@ def _root_relative(path: str, root: str) -> str | None:
     return os.path.relpath(resolved, root)
 
 
-def artifact_uri(path: str) -> str:
+def artifact_uri(exec_context: execution_context.ExecutionContext, path: str) -> str:
     resolved = os.path.realpath(path)
-    relative = _root_relative(resolved, cache_root())
+    relative = _root_relative(resolved, cache_root(exec_context))
     if relative is not None:
         return CACHE_SCHEME + relative.replace(os.sep, "/")
     relative = _root_relative(
-        resolved, os.path.realpath(folder_paths.get_temp_directory())
+        resolved, os.path.realpath(folder_paths.get_temp_directory(exec_context.user_hash))
     )
     if relative is not None:
         return TEMP_SCHEME + relative.replace(os.sep, "/")
-    output = os.path.realpath(folder_paths.get_output_directory())
+    output = os.path.realpath(folder_paths.get_output_directory(exec_context.user_hash))
     relative = _root_relative(resolved, output)
     if relative is None:
         raise ValueError("H3 Relay artifact is outside cache, temp, and output roots.")
     return relative
 
 
-def resolve_artifact(value: str) -> str:
+def resolve_artifact(exec_context: execution_context.ExecutionContext, value: str) -> str:
     raw = str(value)
     if raw.startswith(CACHE_SCHEME):
-        return cache_path(*raw[len(CACHE_SCHEME):].split("/"))
+        return cache_path(exec_context, *raw[len(CACHE_SCHEME):].split("/"))
     if raw.startswith(TEMP_SCHEME):
-        root = os.path.realpath(folder_paths.get_temp_directory())
+        root = os.path.realpath(folder_paths.get_temp_directory(exec_context.user_hash))
         path = os.path.realpath(os.path.join(
             root, *raw[len(TEMP_SCHEME):].split("/")
         ))
@@ -83,42 +80,42 @@ def resolve_artifact(value: str) -> str:
     if os.path.isabs(raw):
         resolved = os.path.realpath(raw)
         allowed = [
-            cache_root(),
-            os.path.realpath(folder_paths.get_temp_directory()),
-            os.path.realpath(folder_paths.get_output_directory()),
+            cache_root(exec_context),
+            os.path.realpath(folder_paths.get_temp_directory(exec_context.user_hash)),
+            os.path.realpath(folder_paths.get_output_directory(exec_context.user_hash)),
         ]
         if not any(_root_relative(resolved, root) is not None for root in allowed):
             raise ValueError("H3 Relay absolute artifact path is unmanaged.")
         return resolved
-    output = os.path.realpath(folder_paths.get_output_directory())
+    output = os.path.realpath(folder_paths.get_output_directory(exec_context.user_hash))
     resolved = os.path.realpath(os.path.join(output, raw))
     if os.path.commonpath([output, resolved]) != output:
         raise ValueError("H3 Relay legacy output artifact escapes output root.")
     return resolved
 
 
-def _preview_path(cache_file: str) -> str:
-    relative = _root_relative(cache_file, cache_root())
+def _preview_path(exec_context: execution_context.ExecutionContext, cache_file: str) -> str:
+    relative = _root_relative(cache_file, cache_root(exec_context))
     if relative is None:
         raise ValueError("Preview source is not in the managed cache.")
-    root = os.path.realpath(folder_paths.get_temp_directory())
+    root = os.path.realpath(folder_paths.get_temp_directory(exec_context.user_hash))
     path = os.path.realpath(os.path.join(root, "h3_relay", "cache", relative))
     if os.path.commonpath([root, path]) != root:
         raise ValueError("H3 Relay preview path escapes the temp root.")
     return path
 
 
-def preview_proxy(path: str) -> tuple[str, str]:
+def preview_proxy(exec_context: execution_context.ExecutionContext, path: str) -> tuple[str, str]:
     resolved = os.path.realpath(path)
-    output = os.path.realpath(folder_paths.get_output_directory())
+    output = os.path.realpath(folder_paths.get_output_directory(exec_context.user_hash))
     if _root_relative(resolved, output) is not None:
         return resolved, "output"
-    temp = os.path.realpath(folder_paths.get_temp_directory())
+    temp = os.path.realpath(folder_paths.get_temp_directory(exec_context.user_hash))
     if _root_relative(resolved, temp) is not None:
         return resolved, "temp"
-    if _root_relative(resolved, cache_root()) is None:
+    if _root_relative(resolved, cache_root(exec_context)) is None:
         raise ValueError("H3 Relay preview source is outside managed roots.")
-    proxy = _preview_path(resolved)
+    proxy = _preview_path(exec_context, resolved)
     os.makedirs(os.path.dirname(proxy), exist_ok=True)
     try:
         if (
@@ -138,11 +135,11 @@ def preview_proxy(path: str) -> tuple[str, str]:
     return proxy, "temp"
 
 
-def video_output_item(path: str) -> dict[str, str]:
-    proxy, kind = preview_proxy(path)
+def video_output_item(exec_context: execution_context.ExecutionContext, path: str) -> dict[str, str]:
+    proxy, kind = preview_proxy(exec_context, path)
     root = (
-        folder_paths.get_output_directory()
-        if kind == "output" else folder_paths.get_temp_directory()
+        folder_paths.get_output_directory(exec_context.user_hash)
+        if kind == "output" else folder_paths.get_temp_directory(exec_context.user_hash)
     )
     relative = os.path.relpath(proxy, os.path.realpath(root))
     return {
@@ -152,8 +149,8 @@ def video_output_item(path: str) -> dict[str, str]:
     }
 
 
-def _logical_revision_group(path: Path, shot: str) -> str:
-    relative = path.relative_to(Path(cache_root()))
+def _logical_revision_group(exec_context: execution_context.ExecutionContext, path: Path, shot: str) -> str:
+    relative = path.relative_to(Path(cache_root(exec_context)))
     parts = relative.parts
     if len(parts) >= 3 and parts[0] == "h3_relay":
         return "/".join(parts[:3]) + "/" + shot
@@ -167,9 +164,9 @@ def _logical_revision_group(path: Path, shot: str) -> str:
     return "/".join(parts[:-1]) + "/" + shot
 
 
-def _cache_files(pattern: str = "*"):
+def _cache_files(exec_context: execution_context.ExecutionContext, pattern: str = "*"):
     """Maintenance must not read or prune through file/directory aliases."""
-    root = Path(cache_root())
+    root = Path(cache_root(exec_context))
     if root.is_dir():
         for path in root.rglob(pattern):
             if (not path.is_symlink() and path.is_file()
@@ -177,21 +174,21 @@ def _cache_files(pattern: str = "*"):
                 yield path
 
 
-def _revision_groups() -> dict[tuple[str, str], list[Path]]:
+def _revision_groups(exec_context: execution_context.ExecutionContext) -> dict[tuple[str, str], list[Path]]:
     groups: dict[tuple[str, str], list[Path]] = {}
-    for path in _cache_files():
+    for path in _cache_files(exec_context):
         match = REVISION_RE.search(path.name)
         if match is None:
             continue
         shot, revision = match.groups()
-        key = (_logical_revision_group(path, shot), revision)
+        key = (_logical_revision_group(exec_context, path, shot), revision)
         groups.setdefault(key, []).append(path)
     return groups
 
 
-def _protected_revisions() -> set[str]:
+def _protected_revisions(exec_context: execution_context.ExecutionContext) -> set[str]:
     protected: set[str] = set()
-    for path in _cache_files("*.json"):
+    for path in _cache_files(exec_context, "*.json"):
         if REVISION_RE.search(path.name):
             continue
         try:
@@ -202,10 +199,10 @@ def _protected_revisions() -> set[str]:
     return protected
 
 
-def cache_stats() -> dict[str, int]:
+def cache_stats(exec_context: execution_context.ExecutionContext) -> dict[str, int]:
     files = 0
     size = 0
-    for path in _cache_files():
+    for path in _cache_files(exec_context):
         try:
             size += path.stat().st_size
             files += 1
@@ -214,17 +211,17 @@ def cache_stats() -> dict[str, int]:
     return {
         "bytes": size,
         "files": files,
-        "revision_groups": len(_revision_groups()),
+        "revision_groups": len(_revision_groups(exec_context)),
     }
 
 
-def _unlink_cache_file(path: Path) -> int:
+def _unlink_cache_file(exec_context: execution_context.ExecutionContext, path: Path) -> int:
     try:
         size = path.stat().st_size
     except OSError:
         size = 0
     try:
-        proxy = Path(_preview_path(str(path)))
+        proxy = Path(_preview_path(exec_context, str(path)))
         if proxy.exists() or proxy.is_symlink():
             proxy.unlink()
     except (OSError, ValueError):
@@ -236,11 +233,11 @@ def _unlink_cache_file(path: Path) -> int:
         return 0
 
 
-def prune_superseded(keep_per_shot: int = 2) -> dict[str, int]:
+def prune_superseded(exec_context: execution_context.ExecutionContext, keep_per_shot: int = 2) -> dict[str, int]:
     keep = max(1, int(keep_per_shot))
-    protected = _protected_revisions()
+    protected = _protected_revisions(exec_context)
     grouped: dict[str, list[tuple[str, list[Path], float]]] = {}
-    for (logical, revision), paths in _revision_groups().items():
+    for (logical, revision), paths in _revision_groups(exec_context).items():
         modified = max(
             (path.stat().st_mtime for path in paths if path.exists()),
             default=0.0,
@@ -257,7 +254,7 @@ def prune_superseded(keep_per_shot: int = 2) -> dict[str, int]:
                 continue
             removed_revisions += 1
             for path in paths:
-                removed = _unlink_cache_file(path)
+                removed = _unlink_cache_file(exec_context, path)
                 if removed:
                     removed_files += 1
                     removed_bytes += removed
@@ -268,8 +265,10 @@ def prune_superseded(keep_per_shot: int = 2) -> dict[str, int]:
     }
 
 
-def maybe_prune_run(keep_per_shot: int = 2) -> None:
-    prune_superseded(keep_per_shot)
+def maybe_prune_run(
+    exec_context: execution_context.ExecutionContext, keep_per_shot: int = 2
+) -> None:
+    prune_superseded(exec_context, keep_per_shot)
 
 
 def format_bytes(value: int) -> str:

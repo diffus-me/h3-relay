@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 
+import execution_context
 from .config import SpectrumH3Config
+from .generic_correction_research import default_store_root
 from .minimax_h3 import install_h3_wrapper, require_native_minimax_h3
 from .runtime import SpectrumH3Runtime
 from .sampling import install_sampler_wrappers
@@ -277,6 +279,7 @@ class SpectrumApplyMiniMaxH3:
                     },
                 ),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("MODEL",)
@@ -312,6 +315,7 @@ class SpectrumApplyMiniMaxH3:
         generic_correction_limiter="hard_clip",
         generic_correction_limit=0.40,
         generic_correction_attenuation="no_attenuation",
+        exec_context: execution_context.ExecutionContext=None,
     ):
         if not enabled:
             return (model,)
@@ -369,6 +373,7 @@ class SpectrumApplyMiniMaxH3:
         patched = model.clone()
         require_native_minimax_h3(patched)
         runtime = SpectrumH3Runtime(config)
+        runtime._research_store_root = default_store_root(exec_context)
         install_sampler_wrappers(patched, runtime)
         install_h3_wrapper(patched)
         return (patched,)

@@ -716,7 +716,9 @@ def _end_run(self: SpectrumH3Runtime, run_id: int) -> None:
     self.model_aware._generic_correction_controller = None
     if block is not None and block.get("compatible"):
         try:
-            result = persist_and_analyze(block)
+            result = persist_and_analyze(
+                block, root=self._research_store_root
+            )
             duplicate_note = " (duplicate ignored)" if result.duplicate else ""
             LOG.warning("\n%s%s", result.console_summary, duplicate_note)
             LOG.warning(

@@ -12,6 +12,7 @@ from typing import Any
 
 import comfy.ldm.modules.attention as attention_module
 import comfy.samplers as sampler_module
+import execution_context
 import folder_paths
 from comfy_api.latest import InputImpl, io
 from comfy_execution.graph_utils import GraphBuilder
@@ -200,7 +201,9 @@ def _h3_frames_for_video_tokens(token_count: int) -> int:
     )
 
 
-def _accepted_checkpoint_frame_count(segment: dict[str, Any]) -> int:
+def _accepted_checkpoint_frame_count(
+    exec_context: execution_context.ExecutionContext, segment: dict[str, Any]
+) -> int:
     recorded = segment.get("checkpoint_frames")
     if recorded is not None:
         frames = int(recorded)
@@ -210,7 +213,7 @@ def _accepted_checkpoint_frame_count(segment: dict[str, Any]) -> int:
     checkpoint_uri = str(segment.get("checkpoint") or "")
     if not checkpoint_uri:
         raise ValueError("Accepted H3 shot has no durable latent checkpoint.")
-    path = relay_cache.resolve_artifact(checkpoint_uri)
+    path = relay_cache.resolve_artifact(exec_context, checkpoint_uri)
     if not os.path.isfile(path):
         raise FileNotFoundError("Accepted H3 checkpoint is missing: %s" % path)
     from safetensors import safe_open
@@ -418,7 +421,10 @@ def _finish_base(raw_sequence: dict[str, Any], previous: Any) -> dict[str, Any]:
     return updated
 
 
-def _rebuild_state(raw_sequence: dict[str, Any]):
+def _rebuild_state(
+    exec_context: execution_context.ExecutionContext,
+    raw_sequence: dict[str, Any]
+):
     index = len(raw_sequence["segments"])
     current = raw_sequence["shots"][index - 1]
     predecessor = dict(raw_sequence)
@@ -432,7 +438,7 @@ def _rebuild_state(raw_sequence: dict[str, Any]):
     prompt = str(current.get("scene_prompt") or current.get("prompt") or "")
     raw_frames = int(current.get("length") or current.get("raw_frames"))
     state, shot = context._steer_state(
-        predecessor,
+        exec_context, predecessor,
         str(current["id"]),
         prompt,
         int(current["seed"]),
@@ -449,19 +455,22 @@ def _rebuild_state(raw_sequence: dict[str, Any]):
     return state, shot, segment
 
 
-def _relay_root(run_name: str, stage: str) -> str:
+def _relay_root(exec_context: execution_context.ExecutionContext, run_name: str, stage: str) -> str:
     normalized = context._safe_name(run_name, "h3_relay")
-    cached = relay_cache.cache_path("h3_relay", normalized, stage)
+    cached = relay_cache.cache_path(exec_context, "h3_relay", normalized, stage)
     legacy = os.path.join(
-        folder_paths.get_output_directory(), "h3_relay", normalized, stage
+        folder_paths.get_output_directory(exec_context.user_hash),
+        "h3_relay", normalized, stage
     )
     path = cached if os.path.isdir(cached) or not os.path.isdir(legacy) else legacy
     os.makedirs(path, exist_ok=True)
     return path
 
 
-def _stage_paths(run_name: str, stage: str, index: int, revision: str) -> dict[str, str]:
-    root = _relay_root(run_name, stage)
+def _stage_paths(exec_context: execution_context.ExecutionContext,
+                 run_name: str, stage: str, index: int,
+                 revision: str) -> dict[str, str]:
+    root = _relay_root(exec_context, run_name, stage)
     return {
         "full": os.path.join(root, "full", "clip_%04d.%s.mp4" % (index, revision)),
         "segment": os.path.join(
@@ -472,9 +481,10 @@ def _stage_paths(run_name: str, stage: str, index: int, revision: str) -> dict[s
     }
 
 
-def _valid_file(path_value: str, expected_hash: str) -> bool:
+def _valid_file(exec_context: execution_context.ExecutionContext,
+                path_value: str, expected_hash: str) -> bool:
     try:
-        path = context._absolute_output_path(path_value)
+        path = context._absolute_output_path(exec_context, path_value)
         return bool(expected_hash) and os.path.isfile(path) and context._file_sha256(path) == expected_hash
     except (OSError, ValueError):
         return False
@@ -549,7 +559,8 @@ def _append_delivery(finish: dict[str, Any], record: dict[str, Any]):
     return updated
 
 
-def _truncate_raw_sequence(sequence: dict[str, Any], shot_index: int) -> dict[str, Any]:
+def _truncate_raw_sequence(exec_context: execution_context.ExecutionContext,
+                           sequence: dict[str, Any], shot_index: int) -> dict[str, Any]:
     sequence = _raw_sequence(sequence)
     shot_index = int(shot_index)
     if shot_index < 1 or len(sequence["segments"]) < shot_index:
@@ -569,8 +580,9 @@ def _truncate_raw_sequence(sequence: dict[str, Any], shot_index: int) -> dict[st
         segment = record.get("h3_segment")
         if not isinstance(segment, dict):
             raise ValueError("Restored raw shot %d has no H3 checkpoint." % index)
-        context._verify_segment_artifacts(segment, index)
+        context._verify_segment_artifacts(exec_context, segment, index)
         if not _valid_file(
+            exec_context,
             str(record.get("enhanced_segment") or ""),
             str(record.get("enhanced_segment_sha256") or ""),
         ):
@@ -578,8 +590,11 @@ def _truncate_raw_sequence(sequence: dict[str, Any], shot_index: int) -> dict[st
     return updated
 
 
-def _restore_raw_from_disk(run_name: str, shot_index: int) -> dict[str, Any]:
-    path = _stage_paths(str(run_name), "raw", int(shot_index), "restore")["sequence"]
+def _restore_raw_from_disk(exec_context: execution_context.ExecutionContext,
+                           run_name: str, shot_index: int) -> dict[str, Any]:
+    path = _stage_paths(
+        exec_context, str(run_name), "raw", int(shot_index), "restore"
+    )["sequence"]
     try:
         sequence = context._read_json(path)
     except (FileNotFoundError, OSError, ValueError) as exc:
@@ -587,10 +602,11 @@ def _restore_raw_from_disk(run_name: str, shot_index: int) -> dict[str, Any]:
             "H3 Relay raw sequence is not available on disk for %s: %s"
             % (run_name, exc)
         ) from exc
-    return _truncate_raw_sequence(sequence, int(shot_index))
+    return _truncate_raw_sequence(exec_context, sequence, int(shot_index))
 
 
 def _restore_finish_from_disk(
+    exec_context: execution_context.ExecutionContext,
     run_name: str, shot_index: int, stage: str,
     delivery_count: int | None = None,
 ) -> dict[str, Any]:
@@ -599,7 +615,9 @@ def _restore_finish_from_disk(
         raise ValueError(
             "H3 Relay restore stage must be ltx, ultimate, or interpolated."
         )
-    path = _stage_paths(str(run_name), stage, int(shot_index), "restore")["sequence"]
+    path = _stage_paths(
+        exec_context, str(run_name), stage, int(shot_index), "restore"
+    )["sequence"]
     try:
         finish = _finish(context._read_json(path))
     except (FileNotFoundError, OSError, ValueError) as exc:
@@ -625,7 +643,9 @@ def _restore_finish_from_disk(
             "H3 Relay %s restore is missing completed delivery shots."
             % stage
         )
-    raw_sequence = _truncate_raw_sequence(finish["raw_sequence"], shot_index)
+    raw_sequence = _truncate_raw_sequence(
+        exec_context, finish["raw_sequence"], shot_index
+    )
     updated = dict(finish)
     updated["raw_sequence"] = raw_sequence
     updated["raw_revisions"] = list(finish["raw_revisions"][:shot_index])
@@ -638,6 +658,7 @@ def _restore_finish_from_disk(
     updated["stage"] = stage
     for index, record in enumerate(updated["ltx_segments"], 1):
         if not _valid_file(
+            exec_context,
             str(record.get("full_segment") or ""),
             str(record.get("full_segment_sha256") or ""),
         ):
@@ -646,6 +667,7 @@ def _restore_finish_from_disk(
             )
     for index, record in enumerate(updated["delivery_segments"], 1):
         if not _valid_file(
+            exec_context,
             str(record.get("delivery_segment") or ""),
             str(record.get("delivery_segment_sha256") or ""),
         ):
@@ -662,7 +684,8 @@ class H3RelayRestoreRawSequence:
             "required": {
                 "run_name": ("STRING", {"forceInput": True}),
                 "shot_index": ("INT", {"default": 1, "min": 1, "max": 128}),
-            }
+            },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (context.STEER_SEQUENCE_TYPE,)
@@ -670,8 +693,11 @@ class H3RelayRestoreRawSequence:
     FUNCTION = "restore"
     CATEGORY = CATEGORY + "/internal"
 
-    def restore(self, run_name, shot_index):
-        return (_restore_raw_from_disk(str(run_name), int(shot_index)),)
+    def restore(self, run_name, shot_index,
+                exec_context: execution_context.ExecutionContext):
+        return (_restore_raw_from_disk(
+            exec_context, str(run_name), int(shot_index)
+        ),)
 
 
 class H3RelayRestoreEnhanced:
@@ -686,7 +712,8 @@ class H3RelayRestoreEnhanced:
                     {"default": "interpolated"},
                 ),
                 "delivery_count": ("INT", {"default": 1, "min": 0, "max": 128}),
-            }
+            },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (FINISH_TYPE,)
@@ -694,9 +721,11 @@ class H3RelayRestoreEnhanced:
     FUNCTION = "restore"
     CATEGORY = CATEGORY + "/internal"
 
-    def restore(self, run_name, shot_index, stage, delivery_count):
+    def restore(self, run_name, shot_index, stage, delivery_count,
+                exec_context: execution_context.ExecutionContext):
         return (_restore_finish_from_disk(
-            str(run_name), int(shot_index), str(stage), int(delivery_count)
+            exec_context, str(run_name), int(shot_index), str(stage),
+            int(delivery_count)
         ),)
 
 
@@ -735,10 +764,11 @@ def _transcode_video(source: str, destination: str, output_crf: int) -> None:
         context._safe_unlink(temporary)
 
 
-def _video_ui(path: str, status: str, result: tuple[Any, ...]):
+def _video_ui(exec_context: execution_context.ExecutionContext,
+              path: str, status: str, result: tuple[Any, ...]):
     return {
         "ui": {
-            "images": [context._video_output_item(path)],
+            "images": [context._video_output_item(exec_context, path)],
             "animated": (True,),
             "text": [status],
         },
@@ -746,7 +776,8 @@ def _video_ui(path: str, status: str, result: tuple[Any, ...]):
     }
 
 
-def _raw_preview_with_audio(sequence: dict[str, Any], output_crf: int = 18):
+def _raw_preview_with_audio(exec_context: execution_context.ExecutionContext,
+                            sequence: dict[str, Any], output_crf: int = 18):
     """Mux the canonical generated WAV into the raw checkpoint preview.
 
     H3 checkpoint MP4s deliberately contain picture only; continuation audio
@@ -763,8 +794,8 @@ def _raw_preview_with_audio(sequence: dict[str, Any], output_crf: int = 18):
     segment = record.get("h3_segment")
     if not isinstance(segment, dict):
         raise ValueError("H3 Relay raw preview is missing its H3 segment record.")
-    source = context._absolute_output_path(str(segment["segment"]))
-    audio = context._absolute_output_path(str(segment["generated_audio"]))
+    source = context._absolute_output_path(exec_context, str(segment["segment"]))
+    audio = context._absolute_output_path(exec_context, str(segment["generated_audio"]))
     if not os.path.isfile(source):
         raise FileNotFoundError("H3 Relay raw checkpoint video is missing: %s" % source)
     if not os.path.isfile(audio):
@@ -777,7 +808,9 @@ def _raw_preview_with_audio(sequence: dict[str, Any], output_crf: int = 18):
     preview_revision = (
         revision if output_crf == 18 else "%s.crf%02d" % (revision, output_crf)
     )
-    paths = _stage_paths(sequence["run_name"], "raw", index, preview_revision)
+    paths = _stage_paths(
+        exec_context, sequence["run_name"], "raw", index, preview_revision
+    )
     preview = paths["segment"]
     os.makedirs(os.path.dirname(preview), exist_ok=True)
     if not _has_audio_stream(preview):
@@ -821,7 +854,7 @@ def _raw_preview_with_audio(sequence: dict[str, Any], output_crf: int = 18):
         finally:
             context._safe_unlink(temporary)
 
-    record["enhanced_segment"] = context._relative_output_path(preview)
+    record["enhanced_segment"] = context._relative_output_path(exec_context, preview)
     record["enhanced_segment_sha256"] = context._file_sha256(preview)
     record["output_crf"] = output_crf
     updated = dict(sequence)
@@ -829,7 +862,7 @@ def _raw_preview_with_audio(sequence: dict[str, Any], output_crf: int = 18):
         record
     ]
     metadata_paths = context._steer_enhanced_paths(
-        sequence["run_name"], index, revision
+        exec_context, sequence["run_name"], index, revision
     )
     context._atomic_json(metadata_paths["metadata"], {
         "format": context.STEER_CACHE_FORMAT,
@@ -932,8 +965,8 @@ class H3RelayInterpolationBundlePack:
 
 class H3RelayH3HybridModelLoader(MiniMaxH3HybridLoader):
     @classmethod
-    def INPUT_TYPES(cls):
-        schema = super().INPUT_TYPES()
+    def INPUT_TYPES(cls, exec_context: execution_context.ExecutionContext):
+        schema = super().INPUT_TYPES(exec_context)
         required = dict(schema["required"])
         base_options, base_config = required["base_model"]
         overlay_options, overlay_config = required["overlay_model"]
@@ -946,7 +979,11 @@ class H3RelayH3HybridModelLoader(MiniMaxH3HybridLoader):
             {**overlay_config, "default": H3_OVERLAY_MODEL},
         )
         required["manual_cache_revision"] = _manual_cache_revision_input()
-        return {"required": required, "optional": dict(schema.get("optional", {}))}
+        return {
+            "required": required,
+            "optional": dict(schema.get("optional", {})),
+            "hidden": dict(schema.get("hidden", {})),
+        }
 
     RETURN_TYPES = (MODEL_BUNDLE_TYPE,)
     RETURN_NAMES = ("h3_model",)
@@ -965,6 +1002,7 @@ class H3RelayH3HybridModelLoader(MiniMaxH3HybridLoader):
         custom_overlays="",
         custom_base="",
         weight_dtype="default",
+        exec_context: execution_context.ExecutionContext=None,
     ):
         (model,) = super().load_hybrid(
             base_model,
@@ -976,6 +1014,7 @@ class H3RelayH3HybridModelLoader(MiniMaxH3HybridLoader):
             custom_overlays,
             custom_base,
             weight_dtype,
+            exec_context,
         )
         fingerprint = context._fingerprint({
             "kind": "h3_hybrid",
@@ -1002,10 +1041,10 @@ class H3RelayH3HybridModelLoader(MiniMaxH3HybridLoader):
 
 class H3RelayH3ModelLoader:
     @classmethod
-    def INPUT_TYPES(cls):
+    def INPUT_TYPES(cls, exec_context: execution_context.ExecutionContext):
         return {
             "required": {
-                "model_name": (folder_paths.get_filename_list("diffusion_models"),),
+                "model_name": (folder_paths.get_filename_list(exec_context, "diffusion_models"),),
                 "weight_dtype": (["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"], {"default": "default"}),
                 "manual_cache_revision": _manual_cache_revision_input(),
             }
@@ -1035,8 +1074,8 @@ class H3RelayH3ModelLoader:
 
 class H3RelayFastH3VSAModelLoader:
     @classmethod
-    def INPUT_TYPES(cls):
-        installed = folder_paths.get_filename_list("diffusion_models")
+    def INPUT_TYPES(cls, exec_context: execution_context.ExecutionContext):
+        installed = folder_paths.get_filename_list(exec_context, "diffusion_models")
         choices = [name for name in installed if name == FAST_H3_VSA_MODEL]
         if not choices:
             choices = [FAST_H3_VSA_MODEL]
@@ -1093,22 +1132,22 @@ class H3RelayFastH3VSAModelLoader:
 
 class H3RelayLTXModelLoader:
     @classmethod
-    def INPUT_TYPES(cls):
+    def INPUT_TYPES(cls, exec_context: execution_context.ExecutionContext):
         return {
             "required": {
-                "model_name": (folder_paths.get_filename_list("diffusion_models"), {"default": LTX_MODEL}),
-                "vae_name": (folder_paths.get_filename_list("vae"), {"default": LTX_VAE}),
-                "latent_2x_model_name": (folder_paths.get_filename_list("latent_upscale_models"), {
+                "model_name": (folder_paths.get_filename_list(exec_context, "diffusion_models"), {"default": LTX_MODEL}),
+                "vae_name": (folder_paths.get_filename_list(exec_context, "vae"), {"default": LTX_VAE}),
+                "latent_2x_model_name": (folder_paths.get_filename_list(exec_context, "latent_upscale_models"), {
                     "default": LTX_UPSCALER,
                     "tooltip": "Learned 2x latent spatial expansion. This establishes the high-resolution target latent before diffusion refinement.",
                 }),
-                "text_encoder_name": (folder_paths.get_filename_list("text_encoders"), {"default": LTX_TEXT_ENCODER}),
-                "distilled_lora": (folder_paths.get_filename_list("loras"), {
+                "text_encoder_name": (folder_paths.get_filename_list(exec_context, "text_encoders"), {"default": LTX_TEXT_ENCODER}),
+                "distilled_lora": (folder_paths.get_filename_list(exec_context, "loras"), {
                     "default": LTX_DISTILLED_LORA,
                     "tooltip": "Adapts the LTX dev transformer for the fast low-step schedule. It does not perform the spatial upscale.",
                 }),
                 "distilled_strength": ("FLOAT", {"default": 1.0, "min": -4.0, "max": 4.0, "step": 0.05}),
-                "pixel_upscale_ic_lora": (folder_paths.get_filename_list("loras"), {
+                "pixel_upscale_ic_lora": (folder_paths.get_filename_list(exec_context, "loras"), {
                     "default": LTX_UPSCALE_LORA,
                     "tooltip": "Reference-conditioned IC-LoRA. It guides diffusion from the original low-resolution pixel video after the latent has been expanded 2x.",
                 }),
@@ -1185,7 +1224,7 @@ class H3RelayLTXModelLoader:
 
 class H3RelayLTXModelAdapter:
     @classmethod
-    def INPUT_TYPES(cls):
+    def INPUT_TYPES(cls, exec_context: execution_context.ExecutionContext):
         return {
             "required": {
                 "model": ("MODEL", {
@@ -1242,11 +1281,11 @@ class H3RelayLTXModelAdapter:
 
 class H3RelayModelLoRA:
     @classmethod
-    def INPUT_TYPES(cls):
+    def INPUT_TYPES(cls, exec_context: execution_context.ExecutionContext):
         return {
             "required": {
                 "model": (MODEL_BUNDLE_TYPE,),
-                "lora_name": (folder_paths.get_filename_list("loras"),),
+                "lora_name": (folder_paths.get_filename_list(exec_context, "loras"),),
                 "strength": ("FLOAT", {"default": 1.0, "min": -100.0, "max": 100.0, "step": 0.01}),
             }
         }
@@ -1340,8 +1379,8 @@ class H3RelayAttention:
 
 class H3RelayInterpolationModelLoader:
     @classmethod
-    def INPUT_TYPES(cls):
-        models = folder_paths.get_filename_list("frame_interpolation")
+    def INPUT_TYPES(cls, exec_context: execution_context.ExecutionContext):
+        models = folder_paths.get_filename_list(exec_context, "frame_interpolation")
         return {
             "required": {
                 "model_name": (models, {"default": models[0] if models else ""}),
@@ -1390,6 +1429,9 @@ class H3RelayCacheManager:
                     "step": 1.0,
                     "tooltip": "Reporting threshold. Active/protected cache entries are never deleted merely to meet the budget.",
                 }),
+            },
+            "hidden": {
+                "exec_context": "EXECUTION_CONTEXT",
             }
         }
 
@@ -1400,15 +1442,15 @@ class H3RelayCacheManager:
     CATEGORY = CATEGORY + "/cache"
     DESCRIPTION = "Inspect H3 Relay's managed cache or prune superseded shot revisions without touching published output videos."
 
-    def manage(self, action, keep_revisions_per_shot, budget_gb):
+    def manage(self, action, keep_revisions_per_shot, budget_gb, exec_context: execution_context.ExecutionContext):
         removed = {
             "removed_bytes": 0,
             "removed_files": 0,
             "removed_revisions": 0,
         }
         if str(action) == "prune_superseded":
-            removed = relay_cache.prune_superseded(keep_revisions_per_shot)
-        after = relay_cache.cache_stats()
+            removed = relay_cache.prune_superseded(exec_context, keep_revisions_per_shot)
+        after = relay_cache.cache_stats(exec_context)
         budget = int(float(budget_gb) * 1024 ** 3)
         status = (
             "H3 Relay cache: %s across %d files and %d revision groups; "
@@ -1428,7 +1470,7 @@ class H3RelayCacheManager:
             status += "; inspect is read-only"
         return {
             "ui": {"text": [status]},
-            "result": (relay_cache.cache_root(), status),
+            "result": (relay_cache.cache_root(exec_context), status),
         }
 
 
@@ -1641,6 +1683,7 @@ class H3RelayGenerateShot(io.ComfyNode):
                 io.String.Output("video_path"),
                 io.String.Output("status"),
             ],
+            hidden=[io.Hidden.exec_context],
         )
 
     @classmethod
@@ -1664,6 +1707,7 @@ class H3RelayGenerateShot(io.ComfyNode):
         reference_video=None,
         reference_video_audio=None,
         reference_audio=None,
+        exec_context=None,
     ):
         result = cls.generate_shot(
             h3_model,
@@ -1684,6 +1728,7 @@ class H3RelayGenerateShot(io.ComfyNode):
             reference_video_audio,
             reference_audio,
             additional_reference_images,
+            exec_context,
         )
         if isinstance(result, dict):
             return io.NodeOutput(
@@ -1714,6 +1759,7 @@ class H3RelayGenerateShot(io.ComfyNode):
         reference_video_audio=None,
         reference_audio=None,
         additional_reference_images=None,
+        exec_context=None,
     ):
         reference_images = _reference_image_slots(
             reference_image_1,
@@ -1751,12 +1797,13 @@ class H3RelayGenerateShot(io.ComfyNode):
             reference_audio,
             relay_model=bundle["model"],
             reference_images_extra=reference_images[3:],
+            exec_context=exec_context,
         )
         if isinstance(result, dict):
             return result
         updated, _, _, status = result
         updated, preview, mux_status = _raw_preview_with_audio(
-            updated, output_crf
+            exec_context, updated, output_crf
         )
         final_status = "%s; %s" % (status, mux_status)
         result_tuple = (
@@ -1765,7 +1812,7 @@ class H3RelayGenerateShot(io.ComfyNode):
             preview,
             final_status,
         )
-        return _video_ui(preview, final_status, result_tuple)
+        return _video_ui(exec_context, preview, final_status, result_tuple)
 
 
 class H3RelayAcceptedRawLatent:
@@ -1791,6 +1838,7 @@ class H3RelayAcceptedRawLatent:
                     ),
                 }),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = ("LATENT", "STRING", "STRING")
@@ -1803,7 +1851,7 @@ class H3RelayAcceptedRawLatent:
         "finishers such as MMH3 Ultimate Upscale without hard-coded paths."
     )
 
-    def load(self, sequence, shot_index, verify_sha256):
+    def load(self, sequence, shot_index, verify_sha256, exec_context=None):
         sequence = context._steer_sequence(sequence)
         segments = sequence.get("segments") or []
         if not segments:
@@ -1830,7 +1878,7 @@ class H3RelayAcceptedRawLatent:
             raise ValueError(
                 "Accepted shot %d has no durable latent checkpoint." % index
             )
-        path = relay_cache.resolve_artifact(checkpoint_uri)
+        path = relay_cache.resolve_artifact(exec_context, checkpoint_uri)
         if not os.path.isfile(path):
             raise FileNotFoundError(
                 "Accepted shot %d checkpoint is missing: %s" % (index, path)
@@ -1891,21 +1939,23 @@ class H3RelayAcceptedRawLatent:
 class H3RelayAcceptRaw(context.MiniMaxH3SteerAcceptRaw):
     CATEGORY = CATEGORY + "/internal"
 
-    def accept(self, sequence, state, segment):
+    def accept(self, sequence, state, segment, exec_context=None):
         output_crf = int(sequence.get("relay_output_crf", 18))
-        updated, _, _, status = super().accept(sequence, state, segment)
+        updated, _, _, status = super().accept(
+            sequence, state, segment, exec_context=exec_context
+        )
         updated = dict(updated)
         records = [dict(item) for item in updated["segments"]]
         current = dict(records[-1])
         h3_segment = dict(current["h3_segment"])
         h3_segment["checkpoint_frames"] = _accepted_checkpoint_frame_count(
-            h3_segment
+            exec_context, h3_segment
         )
         current["h3_segment"] = h3_segment
         records[-1] = current
         updated["segments"] = records
         updated, preview, mux_status = _raw_preview_with_audio(
-            updated, output_crf
+            exec_context, updated, output_crf
         )
         return (
             updated,
@@ -1931,7 +1981,8 @@ class H3RelayAcceptLTX:
                 "context_overlap_frames": ("INT", {"default": 64, "min": 0, "max": 1024, "step": 8}),
                 "vae_temporal_tile_frames": ("INT", {"default": 128, "min": 32, "max": 4096, "step": 8}),
                 "vae_temporal_overlap_frames": ("INT", {"default": 16, "min": 8, "max": 1024, "step": 8}),
-            }
+            },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (FINISH_TYPE, "VIDEO", "STRING", "STRING")
@@ -1952,6 +2003,7 @@ class H3RelayAcceptLTX:
         context_overlap_frames,
         vae_temporal_tile_frames,
         vae_temporal_overlap_frames,
+        exec_context=None,
     ):
         _require_video_api()
         raw_sequence = _raw_sequence(sequence)
@@ -1967,7 +2019,7 @@ class H3RelayAcceptLTX:
             raise ValueError("H3 Relay LTX context consumes the current shot.")
 
         revision = uuid.uuid4().hex
-        paths = _stage_paths(raw_sequence["run_name"], "ltx", index, revision)
+        paths = _stage_paths(exec_context, raw_sequence["run_name"], "ltx", index, revision)
         os.makedirs(os.path.dirname(paths["full"]), exist_ok=True)
         os.makedirs(os.path.dirname(paths["segment"]), exist_ok=True)
         metadata = {
@@ -1987,7 +2039,7 @@ class H3RelayAcceptLTX:
             metadata=metadata,
         )
         delivered = images[context_frames:].detach().cpu().contiguous()
-        audio = context._generated_audio({"segments": [segment]})
+        audio = context._generated_audio(exec_context, {"segments": [segment]})
         context._write_steer_enhanced_segment(
             delivered,
             audio,
@@ -2000,7 +2052,7 @@ class H3RelayAcceptLTX:
         delivery_path = paths["segment"]
         if output_crf != 18:
             delivery_path = _stage_paths(
-                raw_sequence["run_name"], "ltx", index,
+                exec_context, raw_sequence["run_name"], "ltx", index,
                 "%s.crf%02d" % (revision, output_crf),
             )["segment"]
             _transcode_video(paths["segment"], delivery_path, output_crf)
@@ -2010,11 +2062,11 @@ class H3RelayAcceptLTX:
             "revision": revision,
             "cache_key": str(cache_key),
             "raw_record": dict(raw_sequence["segments"][index - 1]),
-            "full_segment": context._relative_output_path(paths["full"]),
+            "full_segment": context._relative_output_path(exec_context, paths["full"]),
             "full_segment_sha256": context._file_sha256(paths["full"]),
-            "master_delivery_segment": context._relative_output_path(paths["segment"]),
+            "master_delivery_segment": context._relative_output_path(exec_context, paths["segment"]),
             "master_delivery_segment_sha256": context._file_sha256(paths["segment"]),
-            "delivery_segment": context._relative_output_path(delivery_path),
+            "delivery_segment": context._relative_output_path(exec_context, delivery_path),
             "delivery_segment_sha256": context._file_sha256(delivery_path),
             "output_crf": output_crf,
             "context_frames": context_frames,
@@ -2034,9 +2086,9 @@ class H3RelayAcceptLTX:
             "record": record,
         })
         context._atomic_json(paths["sequence"], updated)
-        if context._relative_output_path(paths["segment"]).startswith(
+        if context._relative_output_path(exec_context, paths["segment"]).startswith(
                 relay_cache.CACHE_SCHEME):
-            relay_cache.maybe_prune_run(keep_per_shot=2)
+            relay_cache.maybe_prune_run(exec_context, keep_per_shot=2)
         status = (
             "LTX enhanced shot %d: %d context + %d delivered frames; "
             "%d/%d diffusion window, %d/%d VAE tile -> %s"
@@ -2091,7 +2143,8 @@ class H3RelayAcceptUltimate:
                 "spatial_overlap": ("INT", {
                     "default": 128, "min": 0, "max": 2048, "step": 32,
                 }),
-            }
+            },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (FINISH_TYPE, "VIDEO", "STRING", "STRING")
@@ -2115,6 +2168,7 @@ class H3RelayAcceptUltimate:
         tile_width,
         tile_height,
         spatial_overlap,
+        exec_context=None,
     ):
         _require_video_api()
         raw_sequence = _raw_sequence(sequence)
@@ -2132,7 +2186,7 @@ class H3RelayAcceptUltimate:
 
         revision = uuid.uuid4().hex
         paths = _stage_paths(
-            raw_sequence["run_name"], "ultimate", index, revision
+            exec_context, raw_sequence["run_name"], "ultimate", index, revision
         )
         os.makedirs(os.path.dirname(paths["full"]), exist_ok=True)
         os.makedirs(os.path.dirname(paths["segment"]), exist_ok=True)
@@ -2174,6 +2228,7 @@ class H3RelayAcceptUltimate:
         delivery_path = paths["segment"]
         if output_crf != 18:
             delivery_path = _stage_paths(
+                exec_context,
                 raw_sequence["run_name"],
                 "ultimate",
                 index,
@@ -2186,15 +2241,15 @@ class H3RelayAcceptUltimate:
             "revision": revision,
             "cache_key": str(cache_key),
             "raw_record": dict(raw_sequence["segments"][index - 1]),
-            "full_segment": context._relative_output_path(paths["full"]),
+            "full_segment": context._relative_output_path(exec_context, paths["full"]),
             "full_segment_sha256": context._file_sha256(paths["full"]),
             "master_delivery_segment": context._relative_output_path(
-                paths["segment"]
+                exec_context, paths["segment"]
             ),
             "master_delivery_segment_sha256": context._file_sha256(
                 paths["segment"]
             ),
-            "delivery_segment": context._relative_output_path(delivery_path),
+            "delivery_segment": context._relative_output_path(exec_context, delivery_path),
             "delivery_segment_sha256": context._file_sha256(delivery_path),
             "output_crf": output_crf,
             "context_frames": context_frames,
@@ -2218,9 +2273,9 @@ class H3RelayAcceptUltimate:
             "record": record,
         })
         context._atomic_json(paths["sequence"], updated)
-        if context._relative_output_path(paths["segment"]).startswith(
+        if context._relative_output_path(exec_context, paths["segment"]).startswith(
                 relay_cache.CACHE_SCHEME):
-            relay_cache.maybe_prune_run(keep_per_shot=2)
+            relay_cache.maybe_prune_run(exec_context, keep_per_shot=2)
         status = (
             "H3 Ultimate enhanced shot %d at 2x: %d context + %d delivered "
             "frames; %d/%d temporal, %dx%d tiles + %d overlap -> %s"
@@ -2289,6 +2344,7 @@ class H3RelayEnhanceShot:
             "optional": {
                 "previous_enhanced": (FINISH_TYPE,),
             },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (FINISH_TYPE, "VIDEO", "STRING", "STRING")
@@ -2309,6 +2365,7 @@ class H3RelayEnhanceShot:
         vae_temporal_tile_frames,
         vae_temporal_overlap_frames,
         previous_enhanced=None,
+        exec_context: execution_context.ExecutionContext=None,
     ):
         _require_video_api()
         bundle = _model_bundle(ltx_model, "ltx")
@@ -2331,7 +2388,7 @@ class H3RelayEnhanceShot:
         )
         raw_sequence = _raw_sequence(sequence)
         base_finish = _finish_base(raw_sequence, previous_enhanced)
-        state, shot, segment = _rebuild_state(raw_sequence)
+        state, shot, segment = _rebuild_state(exec_context, raw_sequence)
         index = int(state["index"])
         previous_ltx = base_finish["ltx_segments"][-1] if base_finish["ltx_segments"] else None
         cache_contract = {
@@ -2355,7 +2412,7 @@ class H3RelayEnhanceShot:
             **cache_contract,
             "enhanced_crf": int(output_crf),
         })
-        lookup = _stage_paths(raw_sequence["run_name"], "ltx", index, "lookup")
+        lookup = _stage_paths(exec_context, raw_sequence["run_name"], "ltx", index, "lookup")
         try:
             payload = context._read_json(lookup["metadata"])
             record = payload["record"]
@@ -2368,8 +2425,9 @@ class H3RelayEnhanceShot:
                 cache_key,
                 legacy_cache_key if int(output_crf) == 18 else "",
             }
-            and _valid_file(record.get("full_segment", ""), record.get("full_segment_sha256", ""))
+            and _valid_file(exec_context, record.get("full_segment", ""), record.get("full_segment_sha256", ""))
             and _valid_file(
+                exec_context,
                 record.get("master_delivery_segment", record.get("delivery_segment", "")),
                 record.get("master_delivery_segment_sha256", record.get("delivery_segment_sha256", "")),
             )
@@ -2383,12 +2441,12 @@ class H3RelayEnhanceShot:
                 "master_delivery_segment_sha256",
                 record["delivery_segment_sha256"],
             )
-            master_path = context._absolute_output_path(master_value)
+            master_path = context._absolute_output_path(exec_context, master_value)
             if requested_crf == 18:
                 delivery_path = master_path
             else:
                 delivery_path = _stage_paths(
-                    raw_sequence["run_name"], "ltx", index,
+                    exec_context, raw_sequence["run_name"], "ltx", index,
                     "%s.crf%02d" % (record["revision"], requested_crf),
                 )["segment"]
                 if not os.path.isfile(delivery_path):
@@ -2396,7 +2454,7 @@ class H3RelayEnhanceShot:
             record.update({
                 "master_delivery_segment": master_value,
                 "master_delivery_segment_sha256": master_hash,
-                "delivery_segment": context._relative_output_path(delivery_path),
+                "delivery_segment": context._relative_output_path(exec_context, delivery_path),
                 "delivery_segment_sha256": context._file_sha256(delivery_path),
                 "output_crf": requested_crf,
             })
@@ -2413,6 +2471,7 @@ class H3RelayEnhanceShot:
                 % (index, requested_crf)
             )
             return _video_ui(
+                exec_context,
                 path,
                 status,
                 (updated, InputImpl.VideoFromFile(path), path, status),
@@ -2649,6 +2708,7 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
                 io.String.Output("video_path"),
                 io.String.Output("status"),
             ],
+            hidden=[io.Hidden.exec_context],
         )
 
     @classmethod
@@ -2671,6 +2731,7 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
         reference_image_2=None,
         reference_image_3=None,
         additional_reference_images=None,
+        exec_context=None,
     ):
         result = cls.enhance(
             h3_model,
@@ -2690,6 +2751,7 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
             reference_image_2,
             reference_image_3,
             additional_reference_images,
+            exec_context,
         )
         if isinstance(result, dict):
             return io.NodeOutput(
@@ -2719,6 +2781,7 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
         reference_image_2=None,
         reference_image_3=None,
         additional_reference_images=None,
+        exec_context=None,
     ):
         _require_video_api()
         raw_sequence, bundle = _sequence_with_h3_model(sequence, h3_model)
@@ -2729,9 +2792,9 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
                 "Profile used to generate the raw sequence."
             )
         base_finish = _finish_base(raw_sequence, previous_enhanced)
-        state, shot, segment = _rebuild_state(raw_sequence)
+        state, shot, segment = _rebuild_state(exec_context, raw_sequence)
         index = int(state["index"])
-        checkpoint_frames = _accepted_checkpoint_frame_count(segment)
+        checkpoint_frames = _accepted_checkpoint_frame_count(exec_context, segment)
         refinement_direction = str(enhancement_prompt or "").strip()
         resolved_enhancement_prompt = str(shot["prompt"])
         if refinement_direction:
@@ -2815,7 +2878,7 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
             "latent_upscaler": H3_LATENT_UPSCALER,
         }
         cache_key = context._fingerprint(cache_contract)
-        lookup = _stage_paths(raw_sequence["run_name"], "ultimate", index, "lookup")
+        lookup = _stage_paths(exec_context, raw_sequence["run_name"], "ultimate", index, "lookup")
         try:
             payload = context._read_json(lookup["metadata"])
             record = payload["record"]
@@ -2827,10 +2890,12 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
             and payload.get("format") == "h3_relay_ultimate_cache_v1"
             and str(payload.get("cache_key")) == cache_key
             and _valid_file(
+                exec_context,
                 record.get("full_segment", ""),
                 record.get("full_segment_sha256", ""),
             )
             and _valid_file(
+                exec_context,
                 record.get("master_delivery_segment", record.get("delivery_segment", "")),
                 record.get(
                     "master_delivery_segment_sha256",
@@ -2847,11 +2912,12 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
                 "master_delivery_segment_sha256",
                 record["delivery_segment_sha256"],
             )
-            master_path = context._absolute_output_path(master_value)
+            master_path = context._absolute_output_path(exec_context, master_value)
             if requested_crf == 18:
                 delivery_path = master_path
             else:
                 delivery_path = _stage_paths(
+                    exec_context,
                     raw_sequence["run_name"],
                     "ultimate",
                     index,
@@ -2862,7 +2928,7 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
             record.update({
                 "master_delivery_segment": master_value,
                 "master_delivery_segment_sha256": master_hash,
-                "delivery_segment": context._relative_output_path(delivery_path),
+                "delivery_segment": context._relative_output_path(exec_context, delivery_path),
                 "delivery_segment_sha256": context._file_sha256(delivery_path),
                 "output_crf": requested_crf,
             })
@@ -2878,6 +2944,7 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
                 % (index, requested_crf)
             )
             return _video_ui(
+                exec_context,
                 delivery_path,
                 status,
                 (
@@ -3008,14 +3075,17 @@ class H3RelayUltimateEnhanceShot(io.ComfyNode):
 class H3RelayLoadFrames:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"video_path": ("STRING", {"forceInput": True})}}
+        return {
+            "required": {"video_path": ("STRING", {"forceInput": True})},
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
+        }
 
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "load"
     CATEGORY = CATEGORY + "/internal"
 
-    def load(self, video_path):
-        path = context._absolute_output_path(str(video_path))
+    def load(self, video_path, exec_context=None):
+        path = context._absolute_output_path(exec_context, str(video_path))
         return (context._decode_video_images(path),)
 
 
@@ -3030,7 +3100,8 @@ class H3RelayAcceptInterpolation:
                 "model_cache_tag": ("STRING", {"forceInput": True}),
                 "multiplier": ("INT", {"default": 2, "min": 2, "max": 16}),
                 "output_crf": ("INT", {"default": 18, "min": 0, "max": 51}),
-            }
+            },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (FINISH_TYPE, "VIDEO", "STRING", "STRING")
@@ -3046,6 +3117,7 @@ class H3RelayAcceptInterpolation:
         model_cache_tag,
         multiplier,
         output_crf,
+        exec_context=None,
     ):
         _require_video_api()
         finish = _finish(enhanced)
@@ -3064,11 +3136,11 @@ class H3RelayAcceptInterpolation:
             raise ValueError("H3 Relay interpolated context consumes the shot.")
         delivered = images[prefix:].detach().cpu().contiguous()
         revision = uuid.uuid4().hex
-        paths = _stage_paths(finish["run_name"], "interpolated", index, revision)
+        paths = _stage_paths(exec_context, finish["run_name"], "interpolated", index, revision)
         os.makedirs(os.path.dirname(paths["segment"]), exist_ok=True)
         raw_record = source["raw_record"]
         h3_segment = raw_record["h3_segment"]
-        audio = context._generated_audio({"segments": [h3_segment]})
+        audio = context._generated_audio(exec_context, {"segments": [h3_segment]})
         fps = FPS * multiplier
         metadata = {
             "title": "H3 Relay interpolated shot %d" % index,
@@ -3088,7 +3160,7 @@ class H3RelayAcceptInterpolation:
         delivery_path = paths["segment"]
         if output_crf != 18:
             delivery_path = _stage_paths(
-                finish["run_name"], "interpolated", index,
+                exec_context, finish["run_name"], "interpolated", index,
                 "%s.crf%02d" % (revision, output_crf),
             )["segment"]
             _transcode_video(paths["segment"], delivery_path, output_crf)
@@ -3099,9 +3171,9 @@ class H3RelayAcceptInterpolation:
             "cache_key": str(cache_key),
             "raw_record": dict(raw_record),
             "source_ltx_revision": str(source["revision"]),
-            "master_delivery_segment": context._relative_output_path(paths["segment"]),
+            "master_delivery_segment": context._relative_output_path(exec_context, paths["segment"]),
             "master_delivery_segment_sha256": context._file_sha256(paths["segment"]),
-            "delivery_segment": context._relative_output_path(delivery_path),
+            "delivery_segment": context._relative_output_path(exec_context, delivery_path),
             "delivery_segment_sha256": context._file_sha256(delivery_path),
             "output_crf": output_crf,
             "delivered_frames": int(delivered.shape[0]),
@@ -3117,9 +3189,9 @@ class H3RelayAcceptInterpolation:
             "record": record,
         })
         context._atomic_json(paths["sequence"], updated)
-        if context._relative_output_path(paths["segment"]).startswith(
+        if context._relative_output_path(exec_context, paths["segment"]).startswith(
                 relay_cache.CACHE_SCHEME):
-            relay_cache.maybe_prune_run(keep_per_shot=2)
+            relay_cache.maybe_prune_run(exec_context, keep_per_shot=2)
         status = (
             "interpolated shot %d to %dfps; removed %d context frames -> %s"
             % (index, fps, prefix, delivery_path)
@@ -3216,13 +3288,14 @@ def _mux_interpolation_audio(
 
 
 def _chunked_interpolate(
+    exec_context: execution_context.ExecutionContext,
     finish: dict[str, Any], interpolation_model: Any, model_cache_tag: str,
     multiplier: int, output_crf: int, chunk_frames: int, cache_key: str,
 ) -> tuple[dict[str, Any], str, str]:
     finish = _finish(finish)
     index = len(finish["ltx_segments"])
     source = finish["ltx_segments"][index - 1]
-    source_path = context._absolute_output_path(str(source["full_segment"]))
+    source_path = context._absolute_output_path(exec_context, str(source["full_segment"]))
     multiplier = int(multiplier)
     chunk_frames = int(chunk_frames)
     expected = multiplier * (int(source["original_frames"]) - 1) + 1
@@ -3233,7 +3306,7 @@ def _chunked_interpolate(
         raise ValueError("H3 Relay interpolated context consumes the shot.")
 
     revision = uuid.uuid4().hex
-    paths = _stage_paths(finish["run_name"], "interpolated", index, revision)
+    paths = _stage_paths(exec_context, finish["run_name"], "interpolated", index, revision)
     os.makedirs(os.path.dirname(paths["segment"]), exist_ok=True)
     silent = "%s.%s.video.mp4" % (paths["segment"], uuid.uuid4().hex)
     metadata = {
@@ -3296,7 +3369,7 @@ def _chunked_interpolate(
 
     raw_record = source["raw_record"]
     h3_segment = raw_record["h3_segment"]
-    audio = context._generated_audio({"segments": [h3_segment]})
+    audio = context._generated_audio(exec_context, {"segments": [h3_segment]})
     _mux_interpolation_audio(
         silent, paths["segment"], audio, delivered_frames, FPS * multiplier
     )
@@ -3304,7 +3377,7 @@ def _chunked_interpolate(
     delivery_path = paths["segment"]
     if output_crf != 18:
         delivery_path = _stage_paths(
-            finish["run_name"], "interpolated", index,
+            exec_context, finish["run_name"], "interpolated", index,
             "%s.crf%02d" % (revision, output_crf),
         )["segment"]
         _transcode_video(paths["segment"], delivery_path, output_crf)
@@ -3315,9 +3388,9 @@ def _chunked_interpolate(
         "cache_key": str(cache_key),
         "raw_record": dict(raw_record),
         "source_ltx_revision": str(source["revision"]),
-        "master_delivery_segment": context._relative_output_path(paths["segment"]),
+        "master_delivery_segment": context._relative_output_path(exec_context, paths["segment"]),
         "master_delivery_segment_sha256": context._file_sha256(paths["segment"]),
-        "delivery_segment": context._relative_output_path(delivery_path),
+        "delivery_segment": context._relative_output_path(exec_context, delivery_path),
         "delivery_segment_sha256": context._file_sha256(delivery_path),
         "output_crf": output_crf,
         "delivered_frames": delivered_frames,
@@ -3334,9 +3407,9 @@ def _chunked_interpolate(
         "record": record,
     })
     context._atomic_json(paths["sequence"], updated)
-    if context._relative_output_path(paths["segment"]).startswith(
+    if context._relative_output_path(exec_context, paths["segment"]).startswith(
             relay_cache.CACHE_SCHEME):
-        relay_cache.maybe_prune_run(keep_per_shot=2)
+        relay_cache.maybe_prune_run(exec_context, keep_per_shot=2)
     status = (
         "interpolated shot %d to %dfps in %d-frame chunks; removed %d "
         "context frames -> %s"
@@ -3364,7 +3437,8 @@ class H3RelayInterpolateShot:
                         "chunk. Adjacent chunks share one exact boundary frame."
                     ),
                 }),
-            }
+            },
+            "hidden": {"exec_context": "EXECUTION_CONTEXT"},
         }
 
     RETURN_TYPES = (FINISH_TYPE, "VIDEO", "STRING", "STRING")
@@ -3381,6 +3455,7 @@ class H3RelayInterpolateShot:
         multiplier,
         output_crf,
         chunk_frames,
+        exec_context:execution_context.ExecutionContext=None,
     ):
         _require_video_api()
         interpolation_bundle = _interpolation_bundle(interpolation)
@@ -3413,7 +3488,7 @@ class H3RelayInterpolateShot:
             **cache_contract,
             "output_crf": int(output_crf),
         })
-        lookup = _stage_paths(finish["run_name"], "interpolated", index, "lookup")
+        lookup = _stage_paths(exec_context, finish["run_name"], "interpolated", index, "lookup")
         try:
             payload = context._read_json(lookup["metadata"])
             record = payload["record"]
@@ -3427,6 +3502,7 @@ class H3RelayInterpolateShot:
                 legacy_cache_key if int(output_crf) == 18 else "",
             }
             and _valid_file(
+                exec_context,
                 record.get("master_delivery_segment", record.get("delivery_segment", "")),
                 record.get("master_delivery_segment_sha256", record.get("delivery_segment_sha256", "")),
             )
@@ -3440,12 +3516,12 @@ class H3RelayInterpolateShot:
                 "master_delivery_segment_sha256",
                 record["delivery_segment_sha256"],
             )
-            master_path = context._absolute_output_path(master_value)
+            master_path = context._absolute_output_path(exec_context, master_value)
             if requested_crf == 18:
                 path = master_path
             else:
                 path = _stage_paths(
-                    finish["run_name"], "interpolated", index,
+                    exec_context, finish["run_name"], "interpolated", index,
                     "%s.crf%02d" % (record["revision"], requested_crf),
                 )["segment"]
                 if not os.path.isfile(path):
@@ -3453,7 +3529,7 @@ class H3RelayInterpolateShot:
             record.update({
                 "master_delivery_segment": master_value,
                 "master_delivery_segment_sha256": master_hash,
-                "delivery_segment": context._relative_output_path(path),
+                "delivery_segment": context._relative_output_path(exec_context, path),
                 "delivery_segment_sha256": context._file_sha256(path),
                 "output_crf": requested_crf,
             })
@@ -3469,12 +3545,14 @@ class H3RelayInterpolateShot:
                 % (index, requested_crf)
             )
             return _video_ui(
+                exec_context,
                 path,
                 status,
                 (updated, InputImpl.VideoFromFile(path), path, status),
             )
 
         updated, path, status = _chunked_interpolate(
+            exec_context,
             finish,
             interpolation_model,
             model_cache_tag,
@@ -3484,6 +3562,7 @@ class H3RelayInterpolateShot:
             cache_key,
         )
         return _video_ui(
+            exec_context,
             path,
             status,
             (updated, InputImpl.VideoFromFile(path), path, status),
@@ -3624,9 +3703,9 @@ NODE_CLASS_MAPPINGS = {
     "H3RelaySequenceStart": H3RelaySequenceStart,
     "H3RelayGenerateShot": H3RelayGenerateShot,
     "H3RelayAcceptedRawLatent": H3RelayAcceptedRawLatent,
-    "H3RelayEnhanceShot": H3RelayEnhanceShot,
+    # "H3RelayEnhanceShot": H3RelayEnhanceShot,
     "H3RelayUltimateEnhanceShot": H3RelayUltimateEnhanceShot,
-    "H3RelayInterpolateShot": H3RelayInterpolateShot,
+    # "H3RelayInterpolateShot": H3RelayInterpolateShot,
     "H3RelayAssembleRaw": H3RelayAssembleRaw,
     "H3RelayAssemble": H3RelayAssemble,
     "H3RelayInternalHybridLoader": MiniMaxH3HybridLoader,
@@ -3636,13 +3715,13 @@ NODE_CLASS_MAPPINGS = {
     "H3RelayInternalSpectrum": SpectrumApplyMiniMaxH3,
     "H3RelayInternalChainContext": context.MiniMaxH3ChainContext,
     "H3RelayInternalLoopTrim": context_nodes.MiniMaxH3LoopTrim,
-    "H3RelayInternalSegmentSave": context.MiniMaxH3ChainSegmentSave,
+    # "H3RelayInternalSegmentSave": context.MiniMaxH3ChainSegmentSave,
     "H3RelayInternalAcceptRaw": H3RelayAcceptRaw,
     "H3RelayInternalVideoOutput": context.MiniMaxH3ChainVideoOutput,
     "H3RelayInternalSegmentPaths": context.MiniMaxH3SteerSegmentPaths,
     "H3RelayInternalLTXRollingInput": context.MiniMaxH3LTXRollingInput,
     "H3RelayInternalLTXRollingInject": context.MiniMaxH3LTXRollingInject,
-    "H3RelayInternalLTXRollingCheckpoint": context.MiniMaxH3LTXRollingCheckpoint,
+    # "H3RelayInternalLTXRollingCheckpoint": context.MiniMaxH3LTXRollingCheckpoint,
     "H3RelayInternalLTXRollingCrop": context.MiniMaxH3LTXRollingCrop,
     "H3RelayInternalAcceptLTX": H3RelayAcceptLTX,
     "H3RelayInternalAcceptUltimate": H3RelayAcceptUltimate,
@@ -3666,9 +3745,9 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3RelaySequenceStart": "H3 Relay · Sequence Start",
     "H3RelayGenerateShot": "H3 Relay · Generate Shot",
     "H3RelayAcceptedRawLatent": "H3 Relay · Accepted Raw Latent",
-    "H3RelayEnhanceShot": "H3 Relay · LTX 2× Enhance",
+    # "H3RelayEnhanceShot": "H3 Relay · LTX 2× Enhance",
     "H3RelayUltimateEnhanceShot": "H3 Relay · H3 Ultimate 2× Enhance",
-    "H3RelayInterpolateShot": "H3 Relay · Interpolate",
+    # "H3RelayInterpolateShot": "H3 Relay · Interpolate",
     "H3RelayAssembleRaw": "H3 Relay · Assemble Raw Sequence",
     "H3RelayAssemble": "H3 Relay · Assemble",
 }
